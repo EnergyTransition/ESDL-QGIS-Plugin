@@ -812,6 +812,30 @@ class ESDLVisualizer:
         """Return the pyESDL asset for *asset_id*, or None."""
         return self._asset_by_id.get(asset_id)
 
+    def register_asset(self, asset) -> None:
+        """Make *asset* (e.g. one restored after an undo) findable by id again."""
+        self._asset_by_id[asset.id] = asset
+
+    def unregister_asset(self, asset_id: str) -> None:
+        """Forget *asset_id*; its feature is gone from the layer."""
+        self._asset_by_id.pop(asset_id, None)
+
+    def _is_asset_layer(self, layer) -> bool:
+        return layer is not None and any(
+            lyr.id() == layer.id() for name, lyr in self._layers.items() if not name.startswith("_")
+        )
+
+    def asset_ids_for_fids(self, layer, fids) -> dict:
+        """
+        Map feature ids of asset *layer* to the ids of their assets
+        ({} for any other layer). Read from the data provider, so features
+        deleted in a still-uncommitted edit session resolve too.
+        """
+        if not self._is_asset_layer(layer):
+            return {}
+        request = QgsFeatureRequest().setFilterFids(list(fids))
+        return {feat.id(): feat["id"] for feat in layer.dataProvider().getFeatures(request)}
+
     def find_asset_id_near(self, map_point, tolerance: float):
         """
         Return the 'id' of the asset feature under *map_point* (see
@@ -892,10 +916,7 @@ class ESDLVisualizer:
         into its pyESDL asset. Returns the updated asset, or None when the
         feature does not map to a known asset or the geometry can't be applied.
         """
-        asset_layer_ids = {
-            lyr.id() for name, lyr in self._layers.items() if not name.startswith("_")
-        }
-        if layer is None or layer.id() not in asset_layer_ids:
+        if not self._is_asset_layer(layer):
             return None
         feat = layer.getFeature(fid)
         if not feat.isValid():

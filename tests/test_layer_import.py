@@ -17,8 +17,9 @@ from qgis.core import (
     QgsVectorLayer,
 )
 
-_app = QgsApplication([], False)
-_app.initQgis()
+if QgsApplication.instance() is None:
+    _app = QgsApplication([], False)
+    _app.initQgis()
 
 from esdl import esdl  # noqa: E402
 

@@ -41,6 +41,9 @@ class ESDLPlugin:
         self._dock = None
         self._active_map_tool = None
         self._logged_layer_ids = set()
+        # (layer id, feature id) -> DetachedAsset, for features deleted in QGIS
+        # whose assets are out of the model until the deletion is committed.
+        self._detached_assets = {}
         # Active Move Asset edit session: {"layer", "asset_name", "tools", "msg_item"}
         self._move_session = None
         # Switch between QGIS's Vertex Tool and Move Feature tool
@@ -105,6 +108,7 @@ class ESDLPlugin:
         self.energy_system = None
         self._active_map_tool = None
         self._logged_layer_ids.clear()
+        self._detached_assets.clear()
 
     def _load_new(self):
         dlg = ESDLIntroDialog(parent=self.iface.mainWindow())
@@ -156,6 +160,7 @@ class ESDLPlugin:
         self.energy_system = None
         self._active_map_tool = None
         self._logged_layer_ids.clear()
+        self._detached_assets.clear()
 
     def _export(self):
         self._finish_move_session()
@@ -179,10 +184,10 @@ class ESDLPlugin:
 
     def _connect_layer_log_signals(self, layer):
         """
-        Hook a layer's edit signals so QGIS feature edits (Move Asset, or the
-        attribute table) are synced to the model and recorded in the dock's
-        action log. Only committed edits are logged, so dragging, undo and
-        cancelled sessions don't flood the log.
+        Hook a layer's edit signals so QGIS feature edits (Move Asset, the
+        attribute table, deleting features) are synced to the model and
+        recorded in the dock's action log. Only committed edits are logged,
+        so dragging, undo and cancelled sessions don't flood the log.
         Idempotent: a layer that is already connected is skipped, so this
         is safe to call again for layers created after the initial load
         (e.g. the first asset of a newly-added class).
@@ -201,6 +206,16 @@ class ESDLPlugin:
         # and undo/redo/roll-back re-emit this signal, restoring the model.
         layer.geometryChanged.connect(
             lambda fid, geom, lyr=layer: self._on_layer_geometry_changed(lyr, fid, geom)
+        )
+        # Deleting features with QGIS's own tools removes their assets from the
+        # model right away, like geometry edits. Undo / roll-back re-add the
+        # features, which restores the assets; the log entry waits for the commit.
+        layer.featuresDeleted.connect(
+            lambda fids, lyr=layer: self._on_layer_features_deleted(lyr, fids)
+        )
+        layer.featureAdded.connect(lambda fid, lyr=layer: self._on_layer_feature_added(lyr, fid))
+        layer.committedFeaturesRemoved.connect(
+            lambda _layer_id, fids, lyr=layer: self._log_committed_deletions(lyr, fids)
         )
 
     @staticmethod
@@ -229,6 +244,50 @@ class ESDLPlugin:
             return
         if self.visualizer.update_asset_geometry(layer, fid, geom) is not None:
             self.visualizer.refresh_connections()
+
+    def _on_layer_features_deleted(self, layer, fids):
+        """Remove the assets behind features deleted in QGIS (not yet committed) from the model."""
+        if self.visualizer is None:
+            return
+        asset_ids = self.visualizer.asset_ids_for_fids(layer, fids)
+        for fid, asset_id in asset_ids.items():
+            asset = self.visualizer.get_asset_by_id(asset_id)
+            if asset is None:
+                continue
+            self._detached_assets[(layer.id(), fid)] = esdl_model.detach_asset(asset)
+            self.visualizer.unregister_asset(asset_id)
+        if asset_ids:
+            self.visualizer.refresh_connections()
+
+    def _on_layer_feature_added(self, layer, fid):
+        """Put back the asset of a feature that reappeared (undo / roll-back of a delete)."""
+        detached = self._detached_assets.pop((layer.id(), fid), None)
+        if detached is None or self.visualizer is None:
+            return
+        esdl_model.restore_asset(detached)
+        self.visualizer.register_asset(detached.asset)
+        self.visualizer.refresh_connections()
+
+    def _log_committed_deletions(self, layer, fids):
+        """Log the asset deletions saved to *layer*; *fids* are the removed feature ids."""
+        removed = [
+            detached
+            for fid in fids
+            if (detached := self._detached_assets.pop((layer.id(), fid), None)) is not None
+        ]
+        self._log_deleted_assets([detached.asset for detached in removed])
+
+    def _log_deleted_assets(self, assets):
+        """Log deleted *assets* of one class as '[Class] deleted N asset(s): 'name', ...'."""
+        if not assets:
+            return
+        names = [f"'{asset.name or asset.id}'" for asset in assets]
+        more = f", \u2026 (+{len(names) - 5} more)" if len(names) > 5 else ""
+        noun = "asset" if len(names) == 1 else "assets"
+        self._log_change(
+            f"[{type(assets[0]).__name__}] Deleted {len(names)} {noun}: "
+            f"{', '.join(names[:5])}{more}"
+        )
 
     # ------------------------------------------------------------------
     # Add-asset flow
@@ -543,15 +602,9 @@ class ESDLPlugin:
         )
         if reply != QMessageBox.Yes:
             return
-        container = asset.eContainer()
-        feature = asset.eContainmentFeature()
-        if container is not None and feature is not None:
-            if feature.many:
-                container.eGet(feature).remove(asset)
-            else:
-                container.eSet(feature, None)
+        esdl_model.detach_asset(asset)
         self.visualizer.refresh_layers()
-        self._log_change(f"Deleted {type(asset).__name__} '{asset_name}'")
+        self._log_deleted_assets([asset])
 
     # ------------------------------------------------------------------
     # Add-connection flow

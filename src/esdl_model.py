@@ -8,7 +8,7 @@ class-discovery helpers used by the Add Asset flow.
 
 import logging
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 
 from pyecore.ecore import EReference
 
@@ -229,6 +229,57 @@ def get_asset_connections(asset):
             connections.append((out_port, in_port, out_asset, asset))
 
     return connections
+
+
+# ---------------------------------------------------------------------------
+# Asset removal (Delete Asset flow and deletions made with QGIS's own tools)
+# ---------------------------------------------------------------------------
+
+# Everything restore_asset() needs to put a detached asset back: its old
+# position in the containing area and the port links it had.
+DetachedAsset = namedtuple("DetachedAsset", ["asset", "container", "feature", "index", "links"])
+
+
+def detach_asset(asset) -> DetachedAsset:
+    """
+    Remove *asset* from the energy system and disconnect its ports from all
+    other assets. Disconnecting matters: a port left pointing at a removed
+    port is drawn as a ghost connection and exported as an empty
+    `connectedTo=""`.
+
+    Returns a DetachedAsset for restore_asset().
+    """
+    links, seen = [], set()
+    for out_port, in_port, _out_asset, _in_asset in get_asset_connections(asset):
+        if (id(out_port), id(in_port)) not in seen:
+            seen.add((id(out_port), id(in_port)))
+            links.append((out_port, in_port))
+    for out_port, in_port in links:
+        disconnect_ports(out_port, in_port)
+
+    container = asset.eContainer()
+    feature = asset.eContainmentFeature()
+    index = None
+    if container is not None and feature is not None:
+        if feature.many:
+            collection = container.eGet(feature)
+            index = collection.index(asset)
+            collection.remove(asset)
+        else:
+            container.eSet(feature, None)
+    return DetachedAsset(asset, container, feature, index, links)
+
+
+def restore_asset(detached: DetachedAsset) -> None:
+    """Undo detach_asset(): re-insert the asset where it was and reconnect its ports."""
+    if detached.container is not None and detached.feature is not None:
+        if detached.feature.many:
+            collection = detached.container.eGet(detached.feature)
+            collection.insert(min(detached.index, len(collection)), detached.asset)
+        else:
+            detached.container.eSet(detached.feature, detached.asset)
+    for out_port, in_port in detached.links:
+        connect_ports(out_port, in_port)
 
 
 # ---------------------------------------------------------------------------

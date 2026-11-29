@@ -216,7 +216,7 @@ class ESDLDock(QDockWidget):
     def append_change(self, msg: str):
         """Append a timestamped entry to the action log."""
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self._log.append(f"[{ts}]  {msg}")
+        self._log.append(f"{ts}  {msg}")
 
     def closeEvent(self, event):
         """Closing this dock also closes the loaded ESDL — confirm first."""
