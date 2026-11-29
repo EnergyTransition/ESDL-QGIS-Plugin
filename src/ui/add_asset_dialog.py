@@ -27,12 +27,66 @@ from ..esdl_model import (
 )
 
 
+def build_asset_class_combo(loaded_classes, parent=None) -> QComboBox:
+    """
+    Return a class combobox grouped by ESDL capability (Consumer, Producer,
+    Storage, Conversion, Transport, Other), with classes already present in
+    the loaded energy system listed first under "In session". Group headers
+    are non-selectable; the first real class is pre-selected.
+    """
+    loaded_classes = list(loaded_classes)
+    groups = list_asset_classes_grouped()
+    loaded_set = set(loaded_classes)
+
+    combo = QComboBox(parent)
+    model = QStandardItemModel(combo)
+    first_idx = None
+
+    def _add_header(text):
+        item = QStandardItem(text)
+        item.setFlags(Qt.NoItemFlags)
+        item.setForeground(QColor("#2D3C6B"))
+        font = item.font()
+        font.setBold(True)
+        font.setPointSize(font.pointSize() + 2)
+        item.setFont(font)
+        model.appendRow(item)
+
+    def _add_class(name):
+        nonlocal first_idx
+        model.appendRow(QStandardItem(name))
+        if first_idx is None:
+            first_idx = model.rowCount() - 1
+
+    if loaded_classes:
+        _add_header("In session")
+        for cls_name in sorted(loaded_classes):
+            _add_class(cls_name)
+
+    for group_name, class_names in groups.items():
+        remaining = [c for c in class_names if c not in loaded_set]
+        if not remaining:
+            continue
+        _add_header(group_name)
+        for cls_name in remaining:
+            _add_class(cls_name)
+
+    combo.setModel(model)
+    if first_idx is not None:
+        combo.setCurrentIndex(first_idx)
+    return combo
+
+
+def is_class_item(text: str) -> bool:
+    """False for empty text and group-header items of build_asset_class_combo()."""
+    return bool(text) and text[0].isalpha()
+
+
 class PickAssetDialog(QDialog):
     """
-    Shows a class combobox grouped by ESDL capability (Consumer, Producer,
-    Storage, Conversion, Transport, Other), with classes already present in
-    the loaded energy system listed first under "In session". The geometry
-    draw mode is derived automatically from esdl_model.geom_hint_for_class().
+    Shows a class combobox grouped by ESDL capability (see
+    build_asset_class_combo). The geometry draw mode is derived
+    automatically from esdl_model.geom_hint_for_class().
     """
 
     def __init__(self, loaded_classes, parent=None):
@@ -43,47 +97,10 @@ class PickAssetDialog(QDialog):
         self._setup_ui()
 
     def _setup_ui(self):
-        groups = list_asset_classes_grouped()
-        loaded_set = set(self._loaded_classes)
-
         layout = QVBoxLayout(self)
         form = QFormLayout()
 
-        self._class_combo = QComboBox()
-        model = QStandardItemModel(self._class_combo)
-
-        _first_idx = [None]  # mutable container for nonlocal-style capture
-
-        def _add_header(text):
-            item = QStandardItem(text)
-            item.setFlags(Qt.NoItemFlags)
-            item.setForeground(QColor("#2D3C6B"))
-            font = item.font()
-            font.setBold(True)
-            font.setPointSize(font.pointSize() + 2)
-            item.setFont(font)
-            model.appendRow(item)
-
-        def _add_class(name):
-            item = QStandardItem(name)
-            model.appendRow(item)
-            if _first_idx[0] is None:
-                _first_idx[0] = model.rowCount() - 1
-
-        if self._loaded_classes:
-            _add_header("In session")
-            for cls_name in sorted(self._loaded_classes):
-                _add_class(cls_name)
-
-        for group_name, class_names in groups.items():
-            remaining = [c for c in class_names if c not in loaded_set]
-            if not remaining:
-                continue
-            _add_header(group_name)
-            for cls_name in remaining:
-                _add_class(cls_name)
-
-        self._class_combo.setModel(model)
+        self._class_combo = build_asset_class_combo(self._loaded_classes, self)
         self._class_combo.currentTextChanged.connect(self._on_class_changed)
         form.addRow("Asset class:", self._class_combo)
 
@@ -100,13 +117,10 @@ class PickAssetDialog(QDialog):
         btn_box.rejected.connect(self.reject)
         layout.addWidget(btn_box)
 
-        if _first_idx[0] is not None:
-            self._class_combo.setCurrentIndex(_first_idx[0])
-            self._on_class_changed(self._class_combo.currentText())
+        self._on_class_changed(self._class_combo.currentText())
 
     def _on_class_changed(self, class_name: str):
-        # Skip group-header items (non-selectable)
-        if not class_name or not class_name[0].isalpha():
+        if not is_class_item(class_name):
             return
         hint = geom_hint_for_class(class_name)
         labels = {

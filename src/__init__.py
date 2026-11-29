@@ -12,6 +12,7 @@ from .esdl_io import export_esdl_file
 from .esdl_visualize import ESDLVisualizer, qgs_geom_to_esdl
 from .ui.add_asset_dialog import AddAttributesDialog, PickAssetDialog
 from .ui.connection_dialogs import ConnectPortsDialog, DisconnectDialog
+from .ui.convert_layer_dialog import ConvertLayerDialog
 from .ui.dock import ESDLDock
 from .ui.esdl_browser_dialog import EsdlBrowserDialog
 from .ui.intro_dialog import ESDLIntroDialog
@@ -127,6 +128,7 @@ class ESDLPlugin:
         self._dock.set_edit_asset_callback(self._start_edit_asset)
         self._dock.set_move_asset_callback(self._start_move_asset)
         self._dock.set_delete_asset_callback(self._start_delete_asset)
+        self._dock.set_convert_layer_callback(self._start_convert_layer)
         self._dock.set_connect_callback(self._start_connect)
         self._dock.set_disconnect_callback(self._start_disconnect)
         self._dock.set_browse_esdl_callback(self._start_browse_esdl)
@@ -287,6 +289,49 @@ class ESDLPlugin:
         self._connect_layer_log_signals(layer)
 
         self._log_change(f"Added {pick['class_name']} '{pick['name']}'")
+
+    # ------------------------------------------------------------------
+    # Convert-from-layer flow
+    # ------------------------------------------------------------------
+
+    def _start_convert_layer(self):
+        """Bulk-create assets of one class from the features of a user vector layer."""
+        dlg = ConvertLayerDialog(
+            sorted(self.visualizer.known_classes()),
+            excluded_layers=self.visualizer.layers(),
+            parent=self.iface.mainWindow(),
+        )
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        plan = dlg.import_plan()
+        source_name = dlg.source_layer().name()
+
+        area = self.energy_system.instance[0].area
+        assets = []
+        for record in plan.records:
+            asset = esdl_model.create_asset_with_geom(
+                plan.class_name, record.name, record.esdl_geom, asset_id=record.asset_id
+            )
+            esdl_model.apply_typed_attributes(asset, record.attrs)
+            esdl_model.add_default_ports(asset)
+            esdl_model.attach_to_area(asset, area)
+            assets.append(asset)
+
+        layer = self.visualizer.add_assets_to_layer(assets, area.name or "")
+        self._connect_layer_log_signals(layer)
+
+        msg = (
+            f"Converted {len(assets)} feature(s) from layer '{source_name}' "
+            f"into {plan.class_name} assets"
+        )
+        if plan.skipped:
+            msg += f" ({len(plan.skipped)} skipped)"
+        if plan.warning_count:
+            msg += f", {plan.warning_count} attribute value(s) left at ESDL default"
+        self._log_change(msg)
+        self.iface.messageBar().pushMessage(
+            "ESDL", msg, level=1 if plan.skipped or plan.warning_count else 0, duration=10
+        )
 
     # ------------------------------------------------------------------
     # Edit-asset flow

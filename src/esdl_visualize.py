@@ -263,6 +263,38 @@ def _get_esdl_attr_fields(asset):
     return result
 
 
+def _attr_cell_value(value):
+    """Format an ESDL attribute value for an asset-layer cell (see _get_esdl_attr_fields)."""
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, (int, float)):
+        return value
+    return str(value) if value is not None else ""
+
+
+def _asset_feature(fields, asset, class_name: str, area_name: str, extra_names):
+    """
+    Build the asset-layer QgsFeature for *asset*: the standard fields
+    followed by the ESDL attributes in *extra_names*. Returns None if the
+    asset's geometry cannot be shown in QGIS.
+    """
+    geom = _to_qgs_geom(asset.geometry)
+    if geom is None:
+        return None
+    f = QgsFeature(fields)
+    f.setGeometry(geom)
+    f.setAttributes(
+        [
+            asset.id,
+            asset.name or "",
+            class_name,
+            area_name,
+            *(_attr_cell_value(getattr(asset, name, None)) for name in extra_names),
+        ]
+    )
+    return f
+
+
 # ---------------------------------------------------------------------------
 # Geometry helpers (duck-typed — no direct import of esdl.esdl classes)
 # ---------------------------------------------------------------------------
@@ -680,36 +712,14 @@ class ESDLVisualizer:
                 form_cfg.setReadOnly(idx, True)
         layer.setEditFormConfig(form_cfg)
 
+        extra_names = self._extra_fields[class_name]
         features = []
         for e in entries:
             asset = e["asset"]
-            geom = _to_qgs_geom(asset.geometry)
-            if geom is None:
+            f = _asset_feature(layer.fields(), asset, class_name, e["area_name"], extra_names)
+            if f is None:
                 continue
             self._asset_by_id[asset.id] = asset
-
-            # Build attribute list: standard fields first, then extra
-            extra_vals = []
-            for name, qtype, *_ in extra_defs:
-                val = getattr(asset, name, None)
-                if isinstance(val, bool):
-                    extra_vals.append(str(val).lower())
-                elif isinstance(val, (int, float)):
-                    extra_vals.append(val if val is not None else 0)
-                else:
-                    extra_vals.append(str(val) if val is not None else "")
-
-            f = QgsFeature()
-            f.setGeometry(geom)
-            f.setAttributes(
-                [
-                    asset.id,
-                    asset.name or "",
-                    class_name,
-                    e["area_name"],
-                    *extra_vals,
-                ]
-            )
             features.append(f)
 
         pr.addFeatures(features)
@@ -906,34 +916,42 @@ class ESDLVisualizer:
         Returns the QgsVectorLayer the asset was added to (whether reused or
         newly created), or None if the asset's geometry could not be added.
         """
-        class_name = type(asset).__name__
-        self._asset_by_id[asset.id] = asset
+        return self.add_assets_to_layer([asset], area_name)
+
+    def add_assets_to_layer(self, assets, area_name: str = ""):
+        """
+        Batch variant of add_asset_to_layer() for *assets* that all share
+        the same class: features are added in a single provider call.
+
+        Returns the layer the assets were added to, or None if none of them
+        could be added.
+        """
+        assets = list(assets)
+        if not assets:
+            return None
+        class_name = type(assets[0]).__name__
+        for asset in assets:
+            self._asset_by_id[asset.id] = asset
 
         if class_name in self._layers:
             layer = self._layers[class_name]
-            geom = _to_qgs_geom(asset.geometry)
-            if geom is None:
-                return None
             extra_names = self._extra_fields.get(class_name, [])
-            extra_vals = []
-            for name in extra_names:
-                val = getattr(asset, name, None)
-                if isinstance(val, bool):
-                    extra_vals.append(str(val).lower())
-                elif isinstance(val, (int, float)):
-                    extra_vals.append(val if val is not None else 0)
-                else:
-                    extra_vals.append(str(val) if val is not None else "")
-            f = QgsFeature(layer.fields())
-            f.setGeometry(geom)
-            f.setAttributes([asset.id, asset.name or "", class_name, area_name, *extra_vals])
-            layer.dataProvider().addFeatures([f])
+            features = []
+            for asset in assets:
+                f = _asset_feature(layer.fields(), asset, class_name, area_name, extra_names)
+                if f is not None:
+                    features.append(f)
+            if not features:
+                return None
+            layer.dataProvider().addFeatures(features)
             layer.updateExtents()
             layer.triggerRepaint()
             return layer
         else:
-            # First asset of this class — build a full layer from scratch
-            layer = self._build_asset_layer(class_name, [{"asset": asset, "area_name": area_name}])
+            # First asset(s) of this class — build a full layer from scratch
+            layer = self._build_asset_layer(
+                class_name, [{"asset": asset, "area_name": area_name} for asset in assets]
+            )
             if layer is None:
                 return None
             self._layers[class_name] = layer
@@ -941,6 +959,10 @@ class ESDLVisualizer:
             self._insert_layer_ordered(self._layer_parent(), layer)
             layer.triggerRepaint()
             return layer
+
+    def layers(self) -> list:
+        """All QGIS layers managed by this visualizer (assets, areas, connections)."""
+        return list(self._layers.values())
 
     def add_connection_to_layer(self, out_asset, in_asset) -> None:
         """
@@ -1079,34 +1101,14 @@ class ESDLVisualizer:
             pr = layer.dataProvider()
             pr.deleteFeatures([f.id() for f in layer.getFeatures()])
 
-            extra_defs = _get_esdl_attr_fields(entries[0]["asset"])
+            extra_names = [name for name, *_ in _get_esdl_attr_fields(entries[0]["asset"])]
             features = []
             for e in entries:
-                asset = e["asset"]
-                geom = _to_qgs_geom(asset.geometry)
-                if geom is None:
-                    continue
-                extra_vals = []
-                for name, qtype, *_ in extra_defs:
-                    val = getattr(asset, name, None)
-                    if isinstance(val, bool):
-                        extra_vals.append(str(val).lower())
-                    elif isinstance(val, (int, float)):
-                        extra_vals.append(val if val is not None else 0)
-                    else:
-                        extra_vals.append(str(val) if val is not None else "")
-                f = QgsFeature(layer.fields())
-                f.setGeometry(geom)
-                f.setAttributes(
-                    [
-                        asset.id,
-                        asset.name or "",
-                        class_name,
-                        e["area_name"],
-                        *extra_vals,
-                    ]
+                f = _asset_feature(
+                    layer.fields(), e["asset"], class_name, e["area_name"], extra_names
                 )
-                features.append(f)
+                if f is not None:
+                    features.append(f)
             if features:
                 pr.addFeatures(features)
 

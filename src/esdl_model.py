@@ -14,6 +14,8 @@ from pyecore.ecore import EReference
 
 from esdl import esdl
 
+from .esdl_ecore import assign_eattribute
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,15 +81,18 @@ def make_temp_asset(class_name: str):
         return None
 
 
-def create_asset_with_geom(class_name: str, name: str, esdl_geom, attrs: dict = None):
+def create_asset_with_geom(
+    class_name: str, name: str, esdl_geom, attrs: dict = None, asset_id: str = None
+):
     """
-    Instantiate a new pyESDL asset of *class_name*, assign a UUID, and assign
-    the given pre-built *esdl_geom* object (Point, Line, or Polygon).
+    Instantiate a new pyESDL asset of *class_name* with *asset_id* (a new
+    UUID when omitted) and assign the given pre-built *esdl_geom* object
+    (Point, Line, or Polygon).
 
     Returns the new pyESDL asset object.
     """
     cls = getattr(esdl, class_name)
-    asset = cls(id=str(uuid.uuid4()), name=name)
+    asset = cls(id=asset_id or str(uuid.uuid4()), name=name)
     asset.geometry = esdl_geom
     if attrs:
         for k, v in attrs.items():
@@ -96,6 +101,22 @@ def create_asset_with_geom(class_name: str, name: str, esdl_geom, attrs: dict = 
             except Exception as exc:
                 logger.debug("Could not set attribute %r=%r on new asset: %s", k, v, exc)
     return asset
+
+
+def apply_typed_attributes(asset, attrs: dict) -> None:
+    """
+    Assign already-coerced values (see esdl_ecore.coerce_for_eattribute) to
+    *asset*, keyed by EAttribute name. Supports multi-valued attributes.
+    """
+    for name, value in attrs.items():
+        feature = asset.eClass.findEStructuralFeature(name)
+        if feature is None:
+            logger.debug("Unknown attribute %r on %s", name, asset.eClass.name)
+            continue
+        try:
+            assign_eattribute(asset, feature, value)
+        except Exception as exc:
+            logger.debug("Could not set attribute %r=%r on new asset: %s", name, value, exc)
 
 
 def add_default_ports(asset):

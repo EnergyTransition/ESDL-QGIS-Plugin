@@ -5,6 +5,7 @@ Generic helpers for reading and writing primitive EAttribute values on any
 pyecore-backed ESDL object.
 """
 
+import datetime
 import logging
 import uuid
 from collections import namedtuple
@@ -88,6 +89,151 @@ def set_esdl_attr(asset, name: str, raw_value) -> None:
     except Exception as exc:
         # non-critical; leave the original value unchanged
         logger.debug("Could not set attribute %r on %r: %s", name, asset, exc)
+
+
+# ---------------------------------------------------------------------------
+# Typed value conversion (Convert from Layer flow)
+# ---------------------------------------------------------------------------
+
+_TRUE_STRINGS = frozenset({"true", "t", "yes", "y", "1"})
+_FALSE_STRINGS = frozenset({"false", "f", "no", "n", "0"})
+
+
+def settable_eattributes(class_name: str, exclude=frozenset()):
+    """
+    Return the non-derived EAttributes of ESDL class *class_name* that can be
+    set from external data, skipping names in *exclude*. Order follows the
+    meta-model (inherited attributes first).
+    """
+    eclass = esdl.getEClassifier(class_name).eClass
+    result = []
+    seen = set()
+    for feature in eclass.eAllStructuralFeatures():
+        if not isinstance(feature, EAttribute) or getattr(feature, "derived", False):
+            continue
+        if feature.name in exclude or feature.name in seen:
+            continue
+        seen.add(feature.name)
+        result.append(feature)
+    return result
+
+
+def eattribute_type_label(feature) -> str:
+    """Short type label for *feature*, e.g. 'EDouble', 'enum', 'enum list'."""
+    if isinstance(feature.eType, EEnum):
+        return "enum list" if feature.many else "enum"
+    return feature.eType.name
+
+
+def is_empty_value(raw) -> bool:
+    """True for None, Qt null variants/dates and blank strings."""
+    if raw is None:
+        return True
+    is_null = getattr(raw, "isNull", None)
+    if callable(is_null) and is_null():
+        return True
+    return isinstance(raw, str) and not raw.strip()
+
+
+def _to_enum_literal(etype, raw):
+    text = str(raw).strip()
+    for lit in etype.eLiterals:
+        if lit.name.upper() == text.upper():
+            return lit
+    raise ValueError(f"'{text}' is not one of {[lit.name for lit in etype.eLiterals]}")
+
+
+def _to_bool(raw) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(raw)
+    text = str(raw).strip().lower()
+    if text in _TRUE_STRINGS:
+        return True
+    if text in _FALSE_STRINGS:
+        return False
+    raise ValueError(f"'{raw}' is not a boolean")
+
+
+def _to_int(raw) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"'{raw}' is not an integer")
+    if isinstance(raw, int):
+        return raw
+    value = float(str(raw).strip()) if not isinstance(raw, float) else raw
+    if not value.is_integer():
+        raise ValueError(f"'{raw}' is not a whole number")
+    return int(value)
+
+
+def _to_float(raw) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"'{raw}' is not a number")
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    return float(str(raw).strip().replace(",", "."))
+
+
+def _to_datetime(raw) -> datetime.datetime:
+    if isinstance(raw, datetime.datetime):
+        return raw
+    if isinstance(raw, datetime.date):
+        return datetime.datetime(raw.year, raw.month, raw.day)
+    # QDateTime / QDate coming from QGIS date fields
+    for attr in ("toPyDateTime", "toPyDate"):
+        fn = getattr(raw, attr, None)
+        if callable(fn):
+            return _to_datetime(fn())
+    try:
+        return datetime.datetime.fromisoformat(str(raw).strip())
+    except ValueError:
+        raise ValueError(f"'{raw}' is not an ISO date (YYYY-MM-DD[THH:MM:SS])") from None
+
+
+def coerce_for_eattribute(feature, raw):
+    """
+    Convert an external value *raw* (e.g. a QGIS field/expression result) to
+    the Python value expected by ESDL EAttribute *feature*.
+
+    Returns None when *raw* is empty (the attribute should be left unset).
+    Raises ValueError when *raw* cannot be converted. Multi-valued enum
+    attributes accept a list or a comma/semicolon-separated string and
+    return a list of literals.
+    """
+    if is_empty_value(raw):
+        return None
+    etype = feature.eType
+    if isinstance(etype, EEnum):
+        if feature.many:
+            items = raw if isinstance(raw, (list, tuple)) else str(raw).replace(";", ",").split(",")
+            return [_to_enum_literal(etype, item) for item in items if str(item).strip()]
+        return _to_enum_literal(etype, raw)
+    if feature.many:
+        raise ValueError(f"multi-valued attribute type {etype.name} is not supported")
+    py_type = getattr(etype, "eType", None)
+    try:
+        if py_type is bool:
+            return _to_bool(raw)
+        if py_type is int:
+            return _to_int(raw)
+        if py_type is float:
+            return _to_float(raw)
+        if py_type is datetime.datetime:
+            return _to_datetime(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(str(exc) or f"cannot convert '{raw}' to {etype.name}") from None
+    return str(raw)
+
+
+def assign_eattribute(obj, feature, value) -> None:
+    """Assign an already-coerced *value* to *feature* on *obj* (handles many-valued)."""
+    if feature.many:
+        collection = obj.eGet(feature)
+        collection.clear()
+        collection.extend(value)
+    else:
+        obj.eSet(feature, value)
 
 
 # ---------------------------------------------------------------------------
