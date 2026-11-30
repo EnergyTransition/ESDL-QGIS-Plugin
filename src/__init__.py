@@ -31,6 +31,11 @@ def classFactory(iface):
     return ESDLPlugin(iface)
 
 
+def _count(n: int, noun: str) -> str:
+    """'1 asset' / '7 assets'."""
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
 class ESDLPlugin:
     def __init__(self, iface):
         self.iface = iface
@@ -220,23 +225,33 @@ class ESDLPlugin:
 
     @staticmethod
     def _feature_label(layer, fid) -> str:
+        """
+        Describe feature *fid* of *layer* for the action log, e.g. HeatingDemand 'Voorhof'.
+        The class comes from the feature's esdl_class field (the layer name can be renamed by
+        the user); without a name, falls back to e.g. HeatingDemand feature 12.
+        """
         feat = layer.getFeature(fid)
-        name = feat["name"] if feat.isValid() else None
-        return f"[{layer.name()}] '{name}'" if name else f"[{layer.name()}] feature {fid}"
+        fields = layer.fields()
+        kind = layer.name()
+        name = None
+        if feat.isValid():
+            if fields.indexOf("esdl_class") >= 0 and feat["esdl_class"]:
+                kind = feat["esdl_class"]
+            if fields.indexOf("name") >= 0:
+                name = feat["name"]
+        return f"{kind} '{name}'" if name else f"{kind} feature {fid}"
 
     def _log_committed_attributes(self, layer, changes):
         """Log attribute edits saved to *layer*; *changes* maps fid -> {field_idx: value}."""
         fields = layer.fields()
         for fid, values in changes.items():
-            parts = ", ".join(
-                f"'{fields[idx].name()}' \u2192 {val!r}" for idx, val in values.items()
-            )
-            self._log_change(f"{self._feature_label(layer, fid)}: {parts}")
+            parts = ", ".join(f"{fields[idx].name()} \u2192 {val!r}" for idx, val in values.items())
+            self._log_change(f"Changed {self._feature_label(layer, fid)}: {parts}")
 
     def _log_committed_geometries(self, layer, changes):
         """Log geometry edits saved to *layer*; *changes* maps fid -> QgsGeometry."""
         for fid in changes:
-            self._log_change(f"{self._feature_label(layer, fid)}: geometry moved")
+            self._log_change(f"Moved {self._feature_label(layer, fid)}")
 
     def _on_layer_geometry_changed(self, layer, fid, geom):
         """Write an edited feature geometry into the model and redraw connections."""
@@ -278,16 +293,16 @@ class ESDLPlugin:
         self._log_deleted_assets([detached.asset for detached in removed])
 
     def _log_deleted_assets(self, assets):
-        """Log deleted *assets* of one class as '[Class] deleted N asset(s): 'name', ...'."""
+        """Log deleted *assets* (all of one class), listing at most the first five names."""
         if not assets:
             return
+        class_name = type(assets[0]).__name__
         names = [f"'{asset.name or asset.id}'" for asset in assets]
+        if len(names) == 1:
+            self._log_change(f"Deleted {class_name} {names[0]}")
+            return
         more = f", \u2026 (+{len(names) - 5} more)" if len(names) > 5 else ""
-        noun = "asset" if len(names) == 1 else "assets"
-        self._log_change(
-            f"[{type(assets[0]).__name__}] Deleted {len(names)} {noun}: "
-            f"{', '.join(names[:5])}{more}"
-        )
+        self._log_change(f"Deleted {len(names)} {class_name} assets: {', '.join(names[:5])}{more}")
 
     # ------------------------------------------------------------------
     # Add-asset flow
@@ -379,14 +394,11 @@ class ESDLPlugin:
         layer = self.visualizer.add_assets_to_layer(assets, area.name or "")
         self._connect_layer_log_signals(layer)
 
-        msg = (
-            f"Converted {len(assets)} feature(s) from layer '{source_name}' "
-            f"into {plan.class_name} assets"
-        )
+        msg = f"Added {_count(len(assets), plan.class_name + ' asset')} from layer '{source_name}'"
         if plan.skipped:
-            msg += f" ({len(plan.skipped)} skipped)"
+            msg += f", {len(plan.skipped)} skipped"
         if plan.warning_count:
-            msg += f", {plan.warning_count} attribute value(s) left at ESDL default"
+            msg += f", {_count(plan.warning_count, 'warning')}"
         self._log_change(msg)
         self.iface.messageBar().pushMessage(
             "ESDL", msg, level=1 if plan.skipped or plan.warning_count else 0, duration=10

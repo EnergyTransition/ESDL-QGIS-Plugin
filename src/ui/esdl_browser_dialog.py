@@ -256,7 +256,8 @@ class EsdlBrowserDialog(QDialog):
             new_value = obj.eGet(feature) if feature is not None else None
             if new_value != old_value:
                 self.changes.append(
-                    f"{type_name} '{obj_label}'.{attr_name}: {old_value!r} \u2192 {new_value!r}"
+                    f"Changed {type_name} '{obj_label}': "
+                    f"{attr_name} {old_value!r} \u2192 {new_value!r}"
                 )
         self._dirty_attrs = set()
 

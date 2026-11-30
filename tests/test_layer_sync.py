@@ -8,7 +8,7 @@ Run from the repository root with the QGIS Python environment, e.g.:
 
 import unittest
 
-from qgis.core import QgsApplication
+from qgis.core import QgsApplication, QgsGeometry
 
 if QgsApplication.instance() is None:
     _app = QgsApplication([], False)
@@ -115,7 +115,7 @@ class DeleteFeaturesInQgisTest(unittest.TestCase):
         self.assertFalse(any('connectedTo=""' in line for line in _connectedTo_values(xml)))
 
         self.assertTrue(self.layer.commitChanges())
-        self.assertEqual(self.log, ["[HeatingDemand] deleted 1 asset: 'A'"])
+        self.assertEqual(self.log, ["Deleted HeatingDemand 'A'"])
 
     def test_deleting_a_connection_source_leaves_no_ghost_connections(self):
         producer_layer = next(
@@ -147,7 +147,15 @@ class DeleteFeaturesInQgisTest(unittest.TestCase):
         self.assertTrue(self.layer.commitChanges())
         self.assertEqual(self._asset_ids(), ["p"])
         self.assertEqual(len(self.log), 1)
-        self.assertTrue(self.log[0].startswith("[HeatingDemand] deleted 2 assets: "))
+        self.assertTrue(self.log[0].startswith("Deleted 2 HeatingDemand assets: "))
+
+    def test_log_entries_for_attribute_and_geometry_edits(self):
+        self.layer.startEditing()
+        self.layer.changeAttributeValue(self.fid["a"], self.layer.fields().indexOf("power"), 7.0)
+        self.layer.changeGeometry(self.fid["b"], QgsGeometry.fromWkt("POINT(6 53)"))
+        self.assertTrue(self.layer.commitChanges())
+        self.assertIn("Changed HeatingDemand 'A': power \u2192 7.0", self.log)
+        self.assertIn("Moved HeatingDemand 'B'", self.log)
 
 
 if __name__ == "__main__":
