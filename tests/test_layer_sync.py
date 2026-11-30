@@ -1,14 +1,16 @@
 """
-Tests for keeping the ESDL model in sync with deletions made in QGIS, and for
-the asset detach/restore helpers behind them.
+Tests for keeping the ESDL model in sync with edits made in QGIS (deleting
+features, Attribute Table edits), and for the asset detach/restore helpers
+behind them.
 
 Run from the repository root with the QGIS Python environment, e.g.:
     C:\\OSGeo4W\\bin\\python-qgis-ltr.bat -m unittest discover -s tests -t .
 """
 
+import datetime
 import unittest
 
-from qgis.core import QgsApplication, QgsGeometry
+from qgis.core import NULL, QgsApplication, QgsGeometry
 
 if QgsApplication.instance() is None:
     _app = QgsApplication([], False)
@@ -78,7 +80,9 @@ class DetachAssetTest(unittest.TestCase):
         self.assertEqual(len(assets["A"].port[0].connectedTo), 1)
 
 
-class DeleteFeaturesInQgisTest(unittest.TestCase):
+class _PluginLayersTestCase(unittest.TestCase):
+    """A plugin with the three-asset energy system loaded and its layers hooked up."""
+
     def setUp(self):
         self.esh, self.es, self.area, self.assets = _build_energy_system()
         self.plugin = src.ESDLPlugin(_Iface())
@@ -102,6 +106,8 @@ class DeleteFeaturesInQgisTest(unittest.TestCase):
     def _connections_layer(self):
         return next(lyr for lyr in self.plugin.visualizer.layers() if lyr.name() == "Connections")
 
+
+class DeleteFeaturesInQgisTest(_PluginLayersTestCase):
     def test_delete_updates_model_connections_and_export(self):
         self.layer.startEditing()
         self.layer.deleteFeature(self.fid["a"])
@@ -156,6 +162,62 @@ class DeleteFeaturesInQgisTest(unittest.TestCase):
         self.assertTrue(self.layer.commitChanges())
         self.assertIn("Changed HeatingDemand 'A': power \u2192 7.0", self.log)
         self.assertIn("Moved HeatingDemand 'B'", self.log)
+
+
+class AttributeEditsInQgisTest(_PluginLayersTestCase):
+    """Attribute Table edits committed in QGIS must reach the ESDL model."""
+
+    def _edit(self, asset_id, **values):
+        """Change *values* (field -> value) on the feature of *asset_id* and commit."""
+        self.layer.startEditing()
+        for field, value in values.items():
+            idx = self.layer.fields().indexOf(field)
+            self.assertGreaterEqual(idx, 0, f"layer has no field {field!r}")
+            self.layer.changeAttributeValue(self.fid[asset_id], idx, value)
+        self.assertTrue(self.layer.commitChanges())
+
+    def _feature(self, asset_id):
+        return next(f for f in self.layer.getFeatures() if f["id"] == asset_id)
+
+    def test_scalar_edits_reach_the_model(self):
+        self._edit("a", name="Renamed", power=7.5, description="hello")
+        asset = self.assets["A"]
+        self.assertEqual(asset.name, "Renamed")
+        self.assertEqual(asset.power, 7.5)
+        self.assertEqual(asset.description, "hello")
+
+    def test_enum_boolean_and_date_edits_reach_the_model(self):
+        self._edit("a", state="OPTIONAL", aggregated="true", commissioningDate="2024-03-01")
+        asset = self.assets["A"]
+        self.assertEqual(asset.state.name, "OPTIONAL")
+        self.assertIs(asset.aggregated, True)
+        self.assertEqual(asset.commissioningDate, datetime.datetime(2024, 3, 1))
+
+    def test_edit_survives_a_layer_refresh(self):
+        # Edit Asset, Delete Asset, Browse ESDL etc. rebuild all layers from the model
+        self._edit("a", power=7.5, description="hello")
+        self.plugin.visualizer.refresh_layers()
+        feature = self._feature("a")
+        self.assertEqual(feature["power"], 7.5)
+        self.assertEqual(feature["description"], "hello")
+
+    def test_edit_is_exported(self):
+        self._edit("a", power=7.5)
+        self.assertIn('power="7.5"', self.esh.to_string())
+
+    def test_clearing_a_text_cell_clears_the_model_value(self):
+        self._edit("a", description="hello")
+        self.assertEqual(self.assets["A"].description, "hello")
+        self._edit("a", description=NULL)
+        self.assertFalse(self.assets["A"].description)
+
+    def test_invalid_value_is_rejected_and_layer_shows_model_value(self):
+        # Enum columns are plain text in the layer, so any string can be typed
+        self._edit("a", state="OPTIONAL")
+        self.assertEqual(self.assets["A"].state.name, "OPTIONAL")
+        self._edit("a", state="BROKEN")
+        self.assertEqual(self.assets["A"].state.name, "OPTIONAL")
+        self.assertEqual(self._feature("a")["state"], "OPTIONAL")
 
 
 if __name__ == "__main__":

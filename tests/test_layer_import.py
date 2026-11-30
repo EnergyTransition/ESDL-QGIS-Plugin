@@ -1,6 +1,7 @@
 """
-Tests for the Convert from Layer core logic (value coercion, geometry
-preparation and import-plan building).
+Tests for the Convert from Layer core logic (geometry preparation and
+import-plan building) and the typed value conversion it shares with the
+attribute-table sync.
 
 Run from the repository root with the QGIS Python environment, e.g.:
     C:\\OSGeo4W\\bin\\python-qgis-ltr.bat -m unittest discover -s tests -t .
@@ -10,6 +11,7 @@ import datetime
 import unittest
 
 from qgis.core import (
+    NULL,
     QgsApplication,
     QgsCoordinateReferenceSystem,
     QgsFeature,
@@ -23,7 +25,7 @@ if QgsApplication.instance() is None:
 
 from esdl import esdl  # noqa: E402
 
-from src.esdl_ecore import coerce_for_eattribute  # noqa: E402
+from src.esdl_ecore import coerce_for_eattribute, set_eattribute_from_value  # noqa: E402
 from src.layer_import import (  # noqa: E402
     GEOM_CONVERT,
     GEOM_INCOMPATIBLE,
@@ -92,6 +94,58 @@ class CoerceForEAttributeTest(unittest.TestCase):
         feature = _attr("Building", "type")
         values = coerce_for_eattribute(feature, "residential; OFFICE")
         self.assertEqual([v.name for v in values], ["RESIDENTIAL", "OFFICE"])
+
+    def test_qgis_null_is_empty(self):
+        self.assertIsNone(coerce_for_eattribute(_attr("HeatingDemand", "power"), NULL))
+        self.assertIsNone(coerce_for_eattribute(_attr("Pipe", "owner"), NULL))
+
+
+class SetEAttributeFromValueTest(unittest.TestCase):
+    def test_sets_values_by_declared_type(self):
+        # commissioningDate and state start out unset, so their type can't be
+        # guessed from the current value
+        demand = esdl.HeatingDemand(id="a", name="A")
+        set_eattribute_from_value(demand, "power", "7,5")
+        set_eattribute_from_value(demand, "commissioningDate", "2024-03-01")
+        set_eattribute_from_value(demand, "state", "optional")
+        set_eattribute_from_value(demand, "aggregated", "yes")
+        set_eattribute_from_value(demand, "description", 42)
+        self.assertEqual(demand.power, 7.5)
+        self.assertEqual(demand.commissioningDate, datetime.datetime(2024, 3, 1))
+        self.assertEqual(demand.state.name, "OPTIONAL")
+        self.assertIs(demand.aggregated, True)
+        self.assertEqual(demand.description, "42")
+
+    def test_multi_valued_enum(self):
+        building = esdl.Building(id="b")
+        set_eattribute_from_value(building, "type", "RESIDENTIAL, office")
+        self.assertEqual([t.name for t in building.type], ["RESIDENTIAL", "OFFICE"])
+        set_eattribute_from_value(building, "type", "")
+        self.assertEqual(list(building.type), [])
+
+    def test_empty_value_resets_to_default(self):
+        demand = esdl.HeatingDemand(id="a", name="A", description="x", power=5.0)
+        demand.state = esdl.AssetStateEnum.OPTIONAL
+        for name in ("description", "power", "state"):
+            set_eattribute_from_value(demand, name, NULL)
+        self.assertIsNone(demand.description)
+        self.assertEqual(demand.power, 0.0)
+        self.assertEqual(demand.state.name, "ENABLED")
+
+    def test_invalid_input_raises_and_leaves_the_value(self):
+        demand = esdl.HeatingDemand(id="a", name="A", power=5.0)
+        for name, bad in (("power", "abc"), ("state", "BROKEN"), ("aggregated", "maybe")):
+            with self.assertRaises(ValueError):
+                set_eattribute_from_value(demand, name, bad)
+        self.assertEqual(demand.power, 5.0)
+        self.assertEqual(demand.state.name, "ENABLED")
+        self.assertIs(demand.aggregated, False)
+
+    def test_unknown_and_reference_attributes_raise(self):
+        demand = esdl.HeatingDemand(id="a", name="A")
+        for name in ("noSuchAttribute", "geometry", "port"):
+            with self.assertRaises(ValueError):
+                set_eattribute_from_value(demand, name, "x")
 
 
 class GeometryTest(unittest.TestCase):

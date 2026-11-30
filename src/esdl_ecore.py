@@ -227,13 +227,33 @@ def coerce_for_eattribute(feature, raw):
 
 
 def assign_eattribute(obj, feature, value) -> None:
-    """Assign an already-coerced *value* to *feature* on *obj* (handles many-valued)."""
+    """
+    Assign an already-coerced *value* to *feature* on *obj* (handles
+    many-valued ones). None resets the attribute to its default, which the
+    export then omits.
+    """
     if feature.many:
         collection = obj.eGet(feature)
         collection.clear()
-        collection.extend(value)
+        if value is not None:
+            collection.extend(value)
     else:
-        obj.eSet(feature, value)
+        obj.eSet(feature, feature.get_default_value() if value is None else value)
+
+
+def set_eattribute_from_value(obj, name: str, raw) -> None:
+    """
+    Set attribute *name* of *obj* from an external value *raw* (e.g. a QGIS
+    attribute table cell), converting it to the attribute's declared ESDL
+    type. An empty *raw* (None, QGIS NULL, blank text) resets the attribute.
+
+    Raises ValueError, leaving *obj* unchanged, when *name* is not a settable
+    attribute of *obj* or *raw* cannot be converted.
+    """
+    feature = obj.eClass.findEStructuralFeature(name)
+    if not isinstance(feature, EAttribute) or getattr(feature, "derived", False):
+        raise ValueError(f"{obj.eClass.name} has no editable attribute '{name}'")
+    assign_eattribute(obj, feature, coerce_for_eattribute(feature, raw))
 
 
 # ---------------------------------------------------------------------------
