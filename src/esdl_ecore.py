@@ -32,18 +32,18 @@ def describe_asset_attributes(asset, exclude=frozenset()):
     """
     descriptors = []
     seen = set()
-    for feature in type(asset).eClass.eAllStructuralFeatures():
-        name = feature.name
+    for eattribute in type(asset).eClass.eAllStructuralFeatures():
+        name = eattribute.name
         if name in exclude or name in seen:
             continue
-        if not isinstance(feature, EAttribute):
+        if not isinstance(eattribute, EAttribute):
             continue  # skip EReference — those are links to other objects
-        if getattr(feature, "derived", False):
+        if getattr(eattribute, "derived", False):
             continue  # skip computed/derived attributes
         seen.add(name)
 
         value = getattr(asset, name, None)
-        etype = getattr(feature, "eType", None)
+        etype = getattr(eattribute, "eType", None)
         is_enum = isinstance(etype, EEnum)
         enum_options = [lit.name for lit in etype.eLiterals] if is_enum else None
         descriptors.append(AttributeDescriptor(name, value, is_enum, enum_options))
@@ -69,7 +69,7 @@ def coerce_attr_value(value, is_enum: bool = False):
 def set_esdl_attr(asset, name: str, raw_value) -> None:
     """
     Write a value back to a pyESDL asset attribute, coercing *raw_value*
-    (typically a string from an edited feature) to the attribute's current
+    (typically a string from an edited attribute table cell) to the attribute's current
     Python type. Silently skips on error.
     """
     current = getattr(asset, name, None)
@@ -92,7 +92,25 @@ def set_esdl_attr(asset, name: str, raw_value) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Typed value conversion (Convert from Layer flow)
+# Typed value conversion (Convert from Layer flow, Attribute Table sync)
+#
+# Terminology used below (the same word means different things in QGIS and ESDL):
+#   asset / object   a pyESDL instance, e.g. a HeatingDemand.
+#   eattribute       an attribute *definition* from the ESDL meta-model: its name,
+#                    type and multiplicity, e.g. "power: EDouble". It is an
+#                    EAttribute object, not a value. Get one with
+#                    obj.eClass.findEStructuralFeature("power"). (pyecore calls
+#                    EAttributes and EReferences "structural features", hence
+#                    that method name.)
+#   ereference       likewise a definition, of a link to another object, e.g.
+#                    "asset" on Area or "geometry" on an asset (an EReference).
+#                    Not handled by the typed value conversion below.
+#   value            what an asset holds for an eattribute, e.g. 7.5.
+#   raw value        a value from outside ESDL, e.g. a QGIS cell: any type, not
+#                    yet converted.
+#   QGIS feature     one row of a QGIS layer, i.e. one asset on the map.
+#   QGIS field       one column of a layer; its cells hold the values of the
+#                    eattribute with the same name, one per asset.
 # ---------------------------------------------------------------------------
 
 _TRUE_STRINGS = frozenset({"true", "t", "yes", "y", "1"})
@@ -101,28 +119,30 @@ _FALSE_STRINGS = frozenset({"false", "f", "no", "n", "0"})
 
 def settable_eattributes(class_name: str, exclude=frozenset()):
     """
-    Return the non-derived EAttributes of ESDL class *class_name* that can be
-    set from external data, skipping names in *exclude*. Order follows the
-    meta-model (inherited attributes first).
+    Return the eattributes (EAttribute definitions) of ESDL class *class_name*
+    that can be set from external data, skipping derived ones and the names in
+    *exclude*. Inherited eattributes come first, as in the meta-model.
+
+    *class_name*: name of an ESDL class, e.g. "HeatingDemand".
     """
     eclass = esdl.getEClassifier(class_name).eClass
     result = []
     seen = set()
-    for feature in eclass.eAllStructuralFeatures():
-        if not isinstance(feature, EAttribute) or getattr(feature, "derived", False):
+    for eattribute in eclass.eAllStructuralFeatures():
+        if not isinstance(eattribute, EAttribute) or getattr(eattribute, "derived", False):
             continue
-        if feature.name in exclude or feature.name in seen:
+        if eattribute.name in exclude or eattribute.name in seen:
             continue
-        seen.add(feature.name)
-        result.append(feature)
+        seen.add(eattribute.name)
+        result.append(eattribute)
     return result
 
 
-def eattribute_type_label(feature) -> str:
-    """Short type label for *feature*, e.g. 'EDouble', 'enum', 'enum list'."""
-    if isinstance(feature.eType, EEnum):
-        return "enum list" if feature.many else "enum"
-    return feature.eType.name
+def eattribute_type_label(eattribute) -> str:
+    """Short type label for *eattribute*, e.g. 'EDouble', 'enum', 'enum list'."""
+    if isinstance(eattribute.eType, EEnum):
+        return "enum list" if eattribute.many else "enum"
+    return eattribute.eType.name
 
 
 def is_empty_value(raw) -> bool:
@@ -191,25 +211,31 @@ def _to_datetime(raw) -> datetime.datetime:
         raise ValueError(f"'{raw}' is not an ISO date (YYYY-MM-DD[THH:MM:SS])") from None
 
 
-def coerce_for_eattribute(feature, raw):
+def coerce_for_eattribute(eattribute, raw):
     """
-    Convert an external value *raw* (e.g. a QGIS field/expression result) to
-    the Python value expected by ESDL EAttribute *feature*.
+    Convert a raw value to the Python value that *eattribute* expects.
 
-    Returns None when *raw* is empty (the attribute should be left unset).
-    Raises ValueError when *raw* cannot be converted. Multi-valued enum
-    attributes accept a list or a comma/semicolon-separated string and
-    return a list of literals.
+    *eattribute*: the EAttribute definition (not a value), e.g.
+        asset.eClass.findEStructuralFeature("power").
+    *raw*: the value to convert, e.g. a QGIS cell or expression result. Numbers,
+        booleans, dates and enum literals may arrive as text.
+
+    Returns the converted value: a float, int, bool, datetime, enum literal or
+    str as declared; for a multi-valued enum a list of literals, parsed from a
+    list or a comma/semicolon-separated string. Returns None when *raw* is
+    empty (see is_empty_value), meaning "leave the attribute unset".
+
+    Raises ValueError when *raw* cannot be converted.
     """
     if is_empty_value(raw):
         return None
-    etype = feature.eType
+    etype = eattribute.eType
     if isinstance(etype, EEnum):
-        if feature.many:
+        if eattribute.many:
             items = raw if isinstance(raw, (list, tuple)) else str(raw).replace(";", ",").split(",")
             return [_to_enum_literal(etype, item) for item in items if str(item).strip()]
         return _to_enum_literal(etype, raw)
-    if feature.many:
+    if eattribute.many:
         raise ValueError(f"multi-valued attribute type {etype.name} is not supported")
     py_type = getattr(etype, "eType", None)
     try:
@@ -226,34 +252,51 @@ def coerce_for_eattribute(feature, raw):
     return str(raw)
 
 
-def assign_eattribute(obj, feature, value) -> None:
+def assign_eattribute(obj, eattribute, value) -> None:
     """
-    Assign an already-coerced *value* to *feature* on *obj* (handles
-    many-valued ones). None resets the attribute to its default, which the
-    export then omits.
+    Store *value* in the eattribute *eattribute* of *obj*.
+
+    *obj*: the pyESDL object to change, e.g. a HeatingDemand.
+    *eattribute*: the EAttribute definition that says which attribute to set
+        (not a value), e.g. obj.eClass.findEStructuralFeature("power").
+    *value*: an already converted Python value of the type *eattribute*
+        declares (see coerce_for_eattribute); a list for a multi-valued
+        eattribute. None resets the attribute to its ESDL default, which the
+        export omits.
+
+    Does not convert or validate: a value of the wrong type is rejected by
+    pyecore with its own error. Use set_eattribute_from_value() to start from
+    a raw value and an attribute name.
     """
-    if feature.many:
-        collection = obj.eGet(feature)
+    if eattribute.many:
+        collection = obj.eGet(eattribute)
         collection.clear()
         if value is not None:
             collection.extend(value)
     else:
-        obj.eSet(feature, feature.get_default_value() if value is None else value)
+        obj.eSet(eattribute, eattribute.get_default_value() if value is None else value)
 
 
 def set_eattribute_from_value(obj, name: str, raw) -> None:
     """
-    Set attribute *name* of *obj* from an external value *raw* (e.g. a QGIS
-    attribute table cell), converting it to the attribute's declared ESDL
-    type. An empty *raw* (None, QGIS NULL, blank text) resets the attribute.
+    Set the attribute called *name* on *obj* from a raw value, converting it to
+    the type the ESDL meta-model declares for that attribute.
 
-    Raises ValueError, leaving *obj* unchanged, when *name* is not a settable
-    attribute of *obj* or *raw* cannot be converted.
+    *obj*: the pyESDL object to change, e.g. a HeatingDemand.
+    *name*: the attribute's name, e.g. "power", which is also the name of the
+        QGIS field (column) that holds it.
+    *raw*: the value to set, e.g. a QGIS cell; text such as "7,5", "yes" or
+        "2024-03-01" is converted. An empty value (None, QGIS NULL or blank
+        text) resets the attribute to its ESDL default.
+
+    Raises ValueError, leaving *obj* unchanged, when *name* is not an editable
+    attribute of *obj* (unknown, derived or a reference such as "geometry") or
+    when *raw* cannot be converted.
     """
-    feature = obj.eClass.findEStructuralFeature(name)
-    if not isinstance(feature, EAttribute) or getattr(feature, "derived", False):
+    eattribute = obj.eClass.findEStructuralFeature(name)
+    if not isinstance(eattribute, EAttribute) or getattr(eattribute, "derived", False):
         raise ValueError(f"{obj.eClass.name} has no editable attribute '{name}'")
-    assign_eattribute(obj, feature, coerce_for_eattribute(feature, raw))
+    assign_eattribute(obj, eattribute, coerce_for_eattribute(eattribute, raw))
 
 
 # ---------------------------------------------------------------------------
@@ -409,17 +452,17 @@ def resolve_path(obj, path, create_missing=False):
     for seg in path:
         if current is None:
             return None
-        feature = current.eClass.findEStructuralFeature(seg["ref_name"])
-        if feature is None:
+        ereference = current.eClass.findEStructuralFeature(seg["ref_name"])
+        if ereference is None:
             return None
-        value = current.eGet(feature)
+        value = current.eGet(ereference)
         if value is None:
             if not create_missing:
                 return None
             value = instantiate_type(seg["type_name"])
             if hasattr(value, "id"):
                 value.id = str(uuid.uuid4())
-            current.eSet(feature, value)
+            current.eSet(ereference, value)
         current = value
     return current
 
@@ -428,7 +471,7 @@ def clear_path_leaf(obj, path):
     """
     Unset the reference at the end of *path* — i.e. resolve everything up to
     (but not including) the last segment, then clear that segment's
-    containment feature on the resulting parent object.
+    containment reference on the resulting parent object.
 
     Returns True if the leaf was cleared, False if *path* is empty or an
     earlier segment could not be resolved (nothing to clear).
@@ -438,10 +481,10 @@ def clear_path_leaf(obj, path):
     parent = resolve_path(obj, path[:-1], create_missing=False)
     if parent is None:
         return False
-    feature = parent.eClass.findEStructuralFeature(path[-1]["ref_name"])
-    if feature is None:
+    ereference = parent.eClass.findEStructuralFeature(path[-1]["ref_name"])
+    if ereference is None:
         return False
-    parent.eSet(feature, None)
+    parent.eSet(ereference, None)
     return True
 
 
@@ -509,14 +552,14 @@ def set_qau_reference(obj, ref_name: str, qau_type_obj):
     QuantityAndUnitReference (creating one, or reusing the existing wrapper
     if the reference already holds one).
     """
-    feature = obj.eClass.findEStructuralFeature(ref_name)
-    if feature is None:
+    ereference = obj.eClass.findEStructuralFeature(ref_name)
+    if ereference is None:
         return False
-    current = obj.eGet(feature)
+    current = obj.eGet(ereference)
     if isinstance(current, esdl.QuantityAndUnitReference):
         current.reference = qau_type_obj
     else:
         wrapper = esdl.QuantityAndUnitReference()
         wrapper.reference = qau_type_obj
-        obj.eSet(feature, wrapper)
+        obj.eSet(ereference, wrapper)
     return True

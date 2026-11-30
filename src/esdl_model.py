@@ -105,16 +105,16 @@ def create_asset_with_geom(
 
 def apply_typed_attributes(asset, attrs: dict) -> None:
     """
-    Assign already-coerced values (see esdl_ecore.coerce_for_eattribute) to
-    *asset*, keyed by EAttribute name. Supports multi-valued attributes.
+    Assign already-converted values (see esdl_ecore.coerce_for_eattribute) to
+    *asset*, keyed by attribute name. Supports multi-valued attributes.
     """
     for name, value in attrs.items():
-        feature = asset.eClass.findEStructuralFeature(name)
-        if feature is None:
+        eattribute = asset.eClass.findEStructuralFeature(name)
+        if eattribute is None:
             logger.debug("Unknown attribute %r on %s", name, asset.eClass.name)
             continue
         try:
-            assign_eattribute(asset, feature, value)
+            assign_eattribute(asset, eattribute, value)
         except Exception as exc:
             logger.debug("Could not set attribute %r=%r on new asset: %s", name, value, exc)
 
@@ -235,9 +235,11 @@ def get_asset_connections(asset):
 # Asset removal (Delete Asset flow and deletions made with QGIS's own tools)
 # ---------------------------------------------------------------------------
 
-# Everything restore_asset() needs to put a detached asset back: its old
-# position in the containing area and the port links it had.
-DetachedAsset = namedtuple("DetachedAsset", ["asset", "container", "feature", "index", "links"])
+# Everything restore_asset() needs to put a detached asset back: the object that
+# contained it (e.g. an Area), the containment reference it was held by (e.g.
+# Area.asset, an EReference definition, not a QGIS feature), its position in
+# that reference, and the port links it had.
+DetachedAsset = namedtuple("DetachedAsset", ["asset", "container", "ereference", "index", "links"])
 
 
 def detach_asset(asset) -> DetachedAsset:
@@ -258,26 +260,26 @@ def detach_asset(asset) -> DetachedAsset:
         disconnect_ports(out_port, in_port)
 
     container = asset.eContainer()
-    feature = asset.eContainmentFeature()
+    ereference = asset.eContainmentFeature()
     index = None
-    if container is not None and feature is not None:
-        if feature.many:
-            collection = container.eGet(feature)
+    if container is not None and ereference is not None:
+        if ereference.many:
+            collection = container.eGet(ereference)
             index = collection.index(asset)
             collection.remove(asset)
         else:
-            container.eSet(feature, None)
-    return DetachedAsset(asset, container, feature, index, links)
+            container.eSet(ereference, None)
+    return DetachedAsset(asset, container, ereference, index, links)
 
 
 def restore_asset(detached: DetachedAsset) -> None:
     """Undo detach_asset(): re-insert the asset where it was and reconnect its ports."""
-    if detached.container is not None and detached.feature is not None:
-        if detached.feature.many:
-            collection = detached.container.eGet(detached.feature)
+    if detached.container is not None and detached.ereference is not None:
+        if detached.ereference.many:
+            collection = detached.container.eGet(detached.ereference)
             collection.insert(min(detached.index, len(collection)), detached.asset)
         else:
-            detached.container.eSet(detached.feature, detached.asset)
+            detached.container.eSet(detached.ereference, detached.asset)
     for out_port, in_port in detached.links:
         connect_ports(out_port, in_port)
 

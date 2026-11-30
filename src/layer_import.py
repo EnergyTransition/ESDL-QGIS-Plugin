@@ -132,8 +132,8 @@ def prepare_geometry(qgs_geom, geom_hint: str, transform=None):
 
 def target_attributes(class_name: str):
     """EAttributes of *class_name* offered for mapping: 'name' first, then the rest."""
-    features = settable_eattributes(class_name, exclude=EXCLUDED_ATTRIBUTES)
-    return sorted(features, key=lambda f: f.name != "name")
+    eattributes = settable_eattributes(class_name, exclude=EXCLUDED_ATTRIBUTES)
+    return sorted(eattributes, key=lambda eattribute: eattribute.name != "name")
 
 
 @dataclass
@@ -207,8 +207,8 @@ def build_import_plan(
     built so far is then returned.
     """
     expressions = parse_mapping_expressions(mapping)
-    attr_features = {f.name: f for f in target_attributes(class_name)}
-    unknown = set(expressions) - set(attr_features)
+    eattributes = {eattribute.name: eattribute for eattribute in target_attributes(class_name)}
+    unknown = set(expressions) - set(eattributes)
     if unknown:
         raise ValueError(f"Unknown {class_name} attribute(s): {', '.join(sorted(unknown))}")
 
@@ -230,7 +230,7 @@ def build_import_plan(
             break
         try:
             record = _convert_feature(
-                feature, geom_hint, transform, context, expressions, attr_features
+                feature, geom_hint, transform, context, expressions, eattributes
             )
         except GeometrySkip as exc:
             plan.skipped.append((feature.id(), str(exc)))
@@ -241,7 +241,11 @@ def build_import_plan(
     return plan
 
 
-def _convert_feature(feature, geom_hint, transform, context, expressions, attr_features):
+def _convert_feature(feature, geom_hint, transform, context, expressions, eattributes):
+    """
+    Convert one QGIS *feature* (a row of the source layer) into an ImportRecord.
+    *eattributes* maps attribute name -> EAttribute definition (see target_attributes).
+    """
     geom = prepare_geometry(feature.geometry(), geom_hint, transform)
     esdl_geom = qgs_geom_to_esdl(geom, geom_hint)
     if esdl_geom is None:
@@ -257,7 +261,7 @@ def _convert_feature(feature, geom_hint, transform, context, expressions, attr_f
             warnings.append(f"{attr_name}: {expr.evalErrorString()}")
             continue
         try:
-            value = coerce_for_eattribute(attr_features[attr_name], raw)
+            value = coerce_for_eattribute(eattributes[attr_name], raw)
         except ValueError as exc:
             warnings.append(f"{attr_name}: {exc}")
             continue
