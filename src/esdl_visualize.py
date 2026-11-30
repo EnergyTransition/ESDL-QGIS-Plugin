@@ -4,6 +4,7 @@ provides sync-back so edits can be serialised back to an .esdl file.
 """
 
 import logging
+from collections import namedtuple
 
 from qgis.core import (
     Qgis,
@@ -33,7 +34,12 @@ from pathlib import Path
 
 from esdl import esdl
 
-from .esdl_ecore import coerce_attr_value, describe_asset_attributes, set_esdl_attr
+from .esdl_ecore import (
+    coerce_attr_value,
+    describe_asset_attributes,
+    is_empty_value,
+    set_eattribute_from_value,
+)
 from .esdl_model import iter_port_connections
 
 logger = logging.getLogger(__name__)
@@ -269,7 +275,58 @@ def _attr_cell_value(value):
         return str(value).lower()
     if isinstance(value, (int, float)):
         return value
+    if value is not None and not isinstance(value, str) and hasattr(value, "__iter__"):
+        # many-valued attribute, e.g. Building.type -> "RESIDENTIAL, OFFICE"
+        return ", ".join(getattr(item, "name", str(item)) for item in value)
     return str(value) if value is not None else ""
+
+
+def _asset_cell_value(asset, field_name: str):
+    """The value an asset-layer cell for *field_name* shows for *asset*, per the model."""
+    if field_name == "id":
+        return asset.id
+    if field_name == "name":
+        return asset.name or ""
+    if field_name == "esdl_class":
+        return type(asset).__name__
+    if field_name == "area_name":
+        return getattr(asset.eContainer(), "name", None) or ""
+    return _attr_cell_value(getattr(asset, field_name, None))
+
+
+# Result of ESDLVisualizer.apply_attribute_edits for one edited cell. *error* is
+# None when the value was accepted; *value* is what the cell shows afterwards.
+AttributeEdit = namedtuple("AttributeEdit", ["fid", "asset", "field", "raw", "error", "value"])
+
+# Layer fields that mirror the model and cannot be edited in QGIS.
+_READ_ONLY_FIELDS = frozenset({"id", "esdl_class", "area_name"})
+
+
+def _apply_cell_to_asset(asset, field_name: str, raw):
+    """
+    Set the attribute of *asset* that the layer field *field_name* shows to the
+    cell value *raw*. Returns None on success, or why it was rejected (the
+    asset is then unchanged).
+    """
+    if field_name in _READ_ONLY_FIELDS:
+        return f"'{field_name}' is read-only"
+    try:
+        set_eattribute_from_value(asset, field_name, raw)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _cells_equal(a, b) -> bool:
+    """True if two layer cell values say the same; NULL and "" are the same empty cell."""
+    if is_empty_value(a) and is_empty_value(b):
+        return True
+    return a == b
+
+
+def _cell_matches_model(raw, asset, field_name: str) -> bool:
+    """True if the cell value *raw* already says what the model holds for *asset*."""
+    return _cells_equal(raw, _asset_cell_value(asset, field_name))
 
 
 def _asset_feature(fields, asset, class_name: str, area_name: str, extra_names):
@@ -704,9 +761,9 @@ class ESDLVisualizer:
             _apply_line_color(layer, class_name)
             _apply_directional_symbol(layer)
 
-        # Make id and esdl_class read-only in the attribute form
+        # Make the fields that mirror the model read-only in the attribute form and table
         form_cfg = layer.editFormConfig()
-        for read_only_field in ("id", "esdl_class"):
+        for read_only_field in _READ_ONLY_FIELDS:
             idx = layer.fields().indexOf(read_only_field)
             if idx >= 0:
                 form_cfg.setReadOnly(idx, True)
@@ -812,6 +869,69 @@ class ESDLVisualizer:
         """Return the pyESDL asset for *asset_id*, or None."""
         return self._asset_by_id.get(asset_id)
 
+    def register_asset(self, asset) -> None:
+        """Make *asset* (e.g. one restored after an undo) findable by id again."""
+        self._asset_by_id[asset.id] = asset
+
+    def unregister_asset(self, asset_id: str) -> None:
+        """Forget *asset_id*; its feature is gone from the layer."""
+        self._asset_by_id.pop(asset_id, None)
+
+    def is_asset_layer(self, layer) -> bool:
+        """True for the per-class asset layers (not Areas or Connections)."""
+        return layer is not None and any(
+            lyr.id() == layer.id() for name, lyr in self._layers.items() if not name.startswith("_")
+        )
+
+    def asset_ids_for_fids(self, layer, fids) -> dict:
+        """
+        Map feature ids of asset *layer* to the ids of their assets
+        ({} for any other layer). Read from the data provider, so features
+        deleted in a still-uncommitted edit session resolve too.
+        """
+        if not self.is_asset_layer(layer):
+            return {}
+        request = QgsFeatureRequest().setFilterFids(list(fids))
+        return {feat.id(): feat["id"] for feat in layer.dataProvider().getFeatures(request)}
+
+    def apply_attribute_edits(self, layer, changes) -> list:
+        """
+        Apply attribute edits committed on asset *layer* to the model, and make
+        every edited cell show what the model now holds.
+
+        *changes*: {feature id: {field index: new cell value}}, as emitted by
+        QgsVectorLayer.committedAttributeValuesChanges. Each value is converted to
+        the ESDL type of the attribute with the field's name (see
+        esdl_ecore.set_eattribute_from_value). A value that cannot be converted, or
+        an edit of a read-only field, is rejected: the model keeps its value and the
+        cell is put back. Accepted values are written back in canonical form
+        (e.g. 'optional' -> 'OPTIONAL').
+
+        Returns one AttributeEdit per edited cell ([] for a non-asset layer).
+        """
+        if not self.is_asset_layer(layer):
+            return []
+        fields = layer.fields()
+        asset_ids = self.asset_ids_for_fids(layer, changes)
+        edits, cells_to_fix = [], {}
+        for fid, values in changes.items():
+            asset = self._asset_by_id.get(asset_ids.get(fid))
+            if asset is None:
+                continue
+            for idx, raw in values.items():
+                name = fields[idx].name()
+                error = _apply_cell_to_asset(asset, name, raw)
+                shown = _asset_cell_value(asset, name)
+                edits.append(AttributeEdit(fid, asset, name, raw, error, shown))
+                if shown != raw:
+                    cells_to_fix.setdefault(fid, {})[idx] = shown
+        if cells_to_fix:
+            # Straight to the provider: going through the layer would open a new
+            # edit that the user has to save again.
+            layer.dataProvider().changeAttributeValues(cells_to_fix)
+            layer.triggerRepaint()
+        return edits
+
     def find_asset_id_near(self, map_point, tolerance: float):
         """
         Return the 'id' of the asset feature under *map_point* (see
@@ -892,10 +1012,7 @@ class ESDLVisualizer:
         into its pyESDL asset. Returns the updated asset, or None when the
         feature does not map to a known asset or the geometry can't be applied.
         """
-        asset_layer_ids = {
-            lyr.id() for name, lyr in self._layers.items() if not name.startswith("_")
-        }
-        if layer is None or layer.id() not in asset_layer_ids:
+        if not self.is_asset_layer(layer):
             return None
         feat = layer.getFeature(fid)
         if not feat.isValid():
@@ -1013,39 +1130,42 @@ class ESDLVisualizer:
     # Sync edits back into ESDL
     # ------------------------------------------------------------------
 
-    def sync_from_layers(self):
+    def sync_from_layers(self) -> list:
         """
-        Read current feature attributes/geometry from all asset layers
-        and apply them back to the in-memory pyESDL asset objects.
+        Safety net before export: bring the model in line with what the asset
+        layers show. Attribute edits are normally applied as they are saved in
+        QGIS (see apply_attribute_edits); this catches what that path cannot
+        see, namely edits that are still unsaved in an open edit session (the
+        layer's feature requests include them), and cell changes that bypassed
+        the layer's signals. Only cells that differ from the model are applied,
+        so an unedited layer leaves the model untouched. Geometry needs no
+        sync here: it is applied to the model on every edit.
+
+        Returns one AttributeEdit per cell that differed; those with an *error*
+        were rejected (e.g. an invalid enum typed into a cell), and the model
+        kept its value.
         """
+        edits = []
         for class_name, layer in self._layers.items():
             if class_name.startswith("_"):  # skip _areas, _connections, etc.
                 continue
-            extra = self._extra_fields.get(class_name, [])
+            field_names = [
+                name
+                for name in ("name", *self._extra_fields.get(class_name, []))
+                if layer.fields().indexOf(name) >= 0
+            ]
             for feat in layer.getFeatures():
-                asset_id = feat["id"]
-                asset = self._asset_by_id.get(asset_id)
+                asset = self._asset_by_id.get(feat["id"])
                 if asset is None:
                     continue
-
-                # name
-                asset.name = feat["name"]
-
-                # Geometry (Point only — most common)
-                if (
-                    feat.geometry() is not None
-                    and _geom_type_name(asset.geometry) == "Point"
-                    and not feat.geometry().isEmpty()
-                ):
-                    pt = feat.geometry().asPoint()
-                    asset.geometry.lon = pt.x()
-                    asset.geometry.lat = pt.y()
-
-                # All discovered ESDL EAttribute fields
-                for field_name in extra:
-                    raw = feat[field_name]
-                    if raw is not None:
-                        set_esdl_attr(asset, field_name, raw)
+                for name in field_names:
+                    raw = feat[name]
+                    if _cell_matches_model(raw, asset, name):
+                        continue
+                    error = _apply_cell_to_asset(asset, name, raw)
+                    shown = _asset_cell_value(asset, name)
+                    edits.append(AttributeEdit(feat.id(), asset, name, raw, error, shown))
+        return edits
 
     # ------------------------------------------------------------------
     # Serialise
@@ -1061,14 +1181,15 @@ class ESDLVisualizer:
 
     def refresh_layers(self):
         """
-        Rebuild all layer features from the current state of the energy system.
+        Bring all layer features in line with the current state of the energy system.
 
         Keeps QGIS map features in sync with the in-memory pyESDL model after
         add / delete / attribute-edit operations. Existing layer objects
-        (with their styling) are preserved; only the feature data is replaced.
-        An asset-class layer that no longer has any matching assets (e.g.
-        after deleting the last asset of that type) is removed entirely
-        rather than left empty.
+        (with their styling) are preserved, and features are updated in place
+        (see _update_layer_in_place), so edit sessions that are open on a layer
+        with unsaved changes stay valid. An asset-class layer that no longer
+        has any matching assets (e.g. after deleting the last asset of that
+        type) is removed entirely rather than left empty.
         """
         assets_by_class = {}
         area_list = []
@@ -1097,24 +1218,7 @@ class ESDLVisualizer:
             if not entries:
                 emptied_classes.append(class_name)
                 continue
-
-            pr = layer.dataProvider()
-            pr.deleteFeatures([f.id() for f in layer.getFeatures()])
-
-            extra_names = [name for name, *_ in _get_esdl_attr_fields(entries[0]["asset"])]
-            features = []
-            for e in entries:
-                f = _asset_feature(
-                    layer.fields(), e["asset"], class_name, e["area_name"], extra_names
-                )
-                if f is not None:
-                    features.append(f)
-            if features:
-                pr.addFeatures(features)
-
-            layer.updateExtents()
-            layer.triggerRepaint()
-
+            self._update_layer_in_place(layer, class_name, entries)
         if emptied_classes:
             ids = [self._layers[class_name].id() for class_name in emptied_classes]
             QgsProject.instance().removeMapLayers(ids)
@@ -1124,6 +1228,66 @@ class ESDLVisualizer:
 
         # Refresh connections layer
         self._rebuild_connections(assets_by_class)
+
+    def _update_layer_in_place(self, layer, class_name: str, entries: list) -> None:
+        """
+        Make asset *layer* show exactly the assets in *entries* ({"asset", "area_name"}
+        dicts), changing as little as possible: features of assets that are gone are
+        deleted, new assets get a feature, and features whose cells or geometry differ
+        from the model are updated. Everything else, including feature ids, stays as it
+        is. That matters when the layer is open for editing: the pending edits of the
+        user refer to feature ids and stay valid, and an unsaved cell value keeps
+        showing (and is applied when saved) over the value written here.
+        Changes go straight to the data provider, not through the edit buffer.
+        """
+        provider = layer.dataProvider()
+        extra_names = self._extra_fields.get(class_name)
+        if extra_names is None:
+            extra_names = [name for name, *_ in _get_esdl_attr_fields(entries[0]["asset"])]
+        # Features the user deleted in an open edit session stay for the save to delete
+        buffer = layer.editBuffer() if layer.isEditable() else None
+        pending_deletes = set(buffer.deletedFeatureIds()) if buffer is not None else set()
+
+        existing = {feat["id"]: feat for feat in provider.getFeatures()}
+        wanted = {}
+        for entry in entries:
+            feat = _asset_feature(
+                layer.fields(), entry["asset"], class_name, entry["area_name"], extra_names
+            )
+            if feat is not None:
+                wanted[entry["asset"].id] = feat
+
+        gone = [
+            feat.id()
+            for asset_id, feat in existing.items()
+            if asset_id not in wanted and feat.id() not in pending_deletes
+        ]
+        new = [feat for asset_id, feat in wanted.items() if asset_id not in existing]
+        changed_cells, changed_geometries = {}, {}
+        for asset_id, feat in wanted.items():
+            old = existing.get(asset_id)
+            if old is None or old.id() in pending_deletes:
+                continue
+            cells = {
+                idx: value
+                for idx, (old_value, value) in enumerate(zip(old.attributes(), feat.attributes()))
+                if not _cells_equal(old_value, value)
+            }
+            if cells:
+                changed_cells[old.id()] = cells
+            if old.geometry().isNull() or not old.geometry().equals(feat.geometry()):
+                changed_geometries[old.id()] = feat.geometry()
+
+        if gone:
+            provider.deleteFeatures(gone)
+        if changed_cells:
+            provider.changeAttributeValues(changed_cells)
+        if changed_geometries:
+            provider.changeGeometryValues(changed_geometries)
+        if new:
+            provider.addFeatures(new)
+        layer.updateExtents()
+        layer.triggerRepaint()
 
     def refresh_connections(self):
         """

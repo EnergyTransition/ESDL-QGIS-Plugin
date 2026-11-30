@@ -31,6 +31,11 @@ def classFactory(iface):
     return ESDLPlugin(iface)
 
 
+def _count(n: int, noun: str) -> str:
+    """'1 asset' / '7 assets'."""
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
 class ESDLPlugin:
     def __init__(self, iface):
         self.iface = iface
@@ -41,6 +46,9 @@ class ESDLPlugin:
         self._dock = None
         self._active_map_tool = None
         self._logged_layer_ids = set()
+        # (layer id, feature id) -> DetachedAsset, for features deleted in QGIS
+        # whose assets are out of the model until the deletion is committed.
+        self._detached_assets = {}
         # Active Move Asset edit session: {"layer", "asset_name", "tools", "msg_item"}
         self._move_session = None
         # Switch between QGIS's Vertex Tool and Move Feature tool
@@ -105,6 +113,7 @@ class ESDLPlugin:
         self.energy_system = None
         self._active_map_tool = None
         self._logged_layer_ids.clear()
+        self._detached_assets.clear()
 
     def _load_new(self):
         dlg = ESDLIntroDialog(parent=self.iface.mainWindow())
@@ -156,11 +165,11 @@ class ESDLPlugin:
         self.energy_system = None
         self._active_map_tool = None
         self._logged_layer_ids.clear()
+        self._detached_assets.clear()
 
     def _export(self):
         self._finish_move_session()
-        if self.visualizer is not None:
-            self.visualizer.sync_from_layers()
+        self._sync_layers_to_model()
         result = export_esdl_file(self.iface.mainWindow(), self.esh, self.energy_system)
         if result is False:
             self._log_change("Export failed.")
@@ -179,10 +188,10 @@ class ESDLPlugin:
 
     def _connect_layer_log_signals(self, layer):
         """
-        Hook a layer's edit signals so QGIS feature edits (Move Asset, or the
-        attribute table) are synced to the model and recorded in the dock's
-        action log. Only committed edits are logged, so dragging, undo and
-        cancelled sessions don't flood the log.
+        Hook a layer's edit signals so QGIS feature edits (Move Asset, the
+        attribute table, deleting features) are synced to the model and
+        recorded in the dock's action log. Only committed edits are logged,
+        so dragging, undo and cancelled sessions don't flood the log.
         Idempotent: a layer that is already connected is skipped, so this
         is safe to call again for layers created after the initial load
         (e.g. the first asset of a newly-added class).
@@ -191,7 +200,7 @@ class ESDLPlugin:
             return
         self._logged_layer_ids.add(layer.id())
         layer.committedAttributeValuesChanges.connect(
-            lambda _layer_id, changes, lyr=layer: self._log_committed_attributes(lyr, changes)
+            lambda _layer_id, changes, lyr=layer: self._on_committed_attributes(lyr, changes)
         )
         layer.committedGeometriesChanges.connect(
             lambda _layer_id, changes, lyr=layer: self._log_committed_geometries(lyr, changes)
@@ -202,26 +211,107 @@ class ESDLPlugin:
         layer.geometryChanged.connect(
             lambda fid, geom, lyr=layer: self._on_layer_geometry_changed(lyr, fid, geom)
         )
+        # Deleting features with QGIS's own tools removes their assets from the
+        # model right away, like geometry edits. Undo / roll-back re-add the
+        # features, which restores the assets; the log entry waits for the commit.
+        layer.featuresDeleted.connect(
+            lambda fids, lyr=layer: self._on_layer_features_deleted(lyr, fids)
+        )
+        layer.featureAdded.connect(lambda fid, lyr=layer: self._on_layer_feature_added(lyr, fid))
+        layer.committedFeaturesRemoved.connect(
+            lambda _layer_id, fids, lyr=layer: self._log_committed_deletions(lyr, fids)
+        )
 
     @staticmethod
     def _feature_label(layer, fid) -> str:
+        """
+        Describe feature *fid* of *layer* for the action log, e.g. HeatingDemand 'Voorhof'.
+        The class comes from the feature's esdl_class field (the layer name can be renamed by
+        the user); without a name, falls back to e.g. HeatingDemand feature 12.
+        """
         feat = layer.getFeature(fid)
-        name = feat["name"] if feat.isValid() else None
-        return f"[{layer.name()}] '{name}'" if name else f"[{layer.name()}] feature {fid}"
+        fields = layer.fields()
+        kind = layer.name()
+        name = None
+        if feat.isValid():
+            if fields.indexOf("esdl_class") >= 0 and feat["esdl_class"]:
+                kind = feat["esdl_class"]
+            if fields.indexOf("name") >= 0:
+                name = feat["name"]
+        return f"{kind} '{name}'" if name else f"{kind} feature {fid}"
 
-    def _log_committed_attributes(self, layer, changes):
-        """Log attribute edits saved to *layer*; *changes* maps fid -> {field_idx: value}."""
+    def _on_committed_attributes(self, layer, changes):
+        """
+        Apply attribute edits saved to *layer* to the model and log them.
+        *changes* maps fid -> {field_idx: value}. On layers that are not asset
+        layers (Areas, Connections) there is no model to update; edits are only logged.
+        """
+        if self.visualizer is None or not self.visualizer.is_asset_layer(layer):
+            self._log_layer_attribute_changes(layer, changes)
+            return
+        edits = self.visualizer.apply_attribute_edits(layer, changes)
+        rejected_count = self._log_attribute_edits(edits)
+        if rejected_count:
+            self.iface.messageBar().pushMessage(
+                "ESDL",
+                f"{_count(rejected_count, 'attribute value')} rejected and reset to the ESDL "
+                "model's value \u2014 see the action log.",
+                level=1,
+                duration=10,
+            )
+
+    def _log_attribute_edits(self, edits) -> int:
+        """
+        Log *edits* (AttributeEdit list) per asset: the accepted ones as 'Changed ...',
+        the rejected ones as 'Rejected ...'. Returns the number of rejected edits.
+        """
+        rejected_count = 0
+        groups = {}
+        for edit in edits:
+            groups.setdefault(id(edit.asset), []).append(edit)
+        for assets_edits in groups.values():
+            asset = assets_edits[0].asset
+            label = f"{type(asset).__name__} '{asset.name or asset.id}'"
+            accepted = [e for e in assets_edits if e.error is None]
+            rejected = [e for e in assets_edits if e.error is not None]
+            if accepted:
+                parts = ", ".join(f"{e.field} \u2192 {e.value!r}" for e in accepted)
+                self._log_change(f"Changed {label}: {parts}")
+            if rejected:
+                rejected_count += len(rejected)
+                parts = ", ".join(f"{e.field} {e.raw!r} ({e.error})" for e in rejected)
+                self._log_change(f"Rejected {_count(len(rejected), 'value')} for {label}: {parts}")
+        return rejected_count
+
+    def _sync_layers_to_model(self):
+        """
+        Before export, apply what the asset layers show to the model (see
+        ESDLVisualizer.sync_from_layers) and report any invalid unsaved cell
+        values, which are not exported.
+        """
+        if self.visualizer is None:
+            return
+        rejected = [edit for edit in self.visualizer.sync_from_layers() if edit.error]
+        if self._log_attribute_edits(rejected):
+            self.iface.messageBar().pushMessage(
+                "ESDL",
+                f"{_count(len(rejected), 'invalid attribute value')} in unsaved edits not "
+                "exported; the ESDL model's value was used \u2014 see the action log.",
+                level=1,
+                duration=10,
+            )
+
+    def _log_layer_attribute_changes(self, layer, changes):
+        """Log attribute edits saved to a layer that has no counterpart in the model."""
         fields = layer.fields()
         for fid, values in changes.items():
-            parts = ", ".join(
-                f"'{fields[idx].name()}' \u2192 {val!r}" for idx, val in values.items()
-            )
-            self._log_change(f"{self._feature_label(layer, fid)}: {parts}")
+            parts = ", ".join(f"{fields[idx].name()} \u2192 {val!r}" for idx, val in values.items())
+            self._log_change(f"Changed {self._feature_label(layer, fid)}: {parts}")
 
     def _log_committed_geometries(self, layer, changes):
         """Log geometry edits saved to *layer*; *changes* maps fid -> QgsGeometry."""
         for fid in changes:
-            self._log_change(f"{self._feature_label(layer, fid)}: geometry moved")
+            self._log_change(f"Moved {self._feature_label(layer, fid)}")
 
     def _on_layer_geometry_changed(self, layer, fid, geom):
         """Write an edited feature geometry into the model and redraw connections."""
@@ -229,6 +319,50 @@ class ESDLPlugin:
             return
         if self.visualizer.update_asset_geometry(layer, fid, geom) is not None:
             self.visualizer.refresh_connections()
+
+    def _on_layer_features_deleted(self, layer, fids):
+        """Remove the assets behind features deleted in QGIS (not yet committed) from the model."""
+        if self.visualizer is None:
+            return
+        asset_ids = self.visualizer.asset_ids_for_fids(layer, fids)
+        for fid, asset_id in asset_ids.items():
+            asset = self.visualizer.get_asset_by_id(asset_id)
+            if asset is None:
+                continue
+            self._detached_assets[(layer.id(), fid)] = esdl_model.detach_asset(asset)
+            self.visualizer.unregister_asset(asset_id)
+        if asset_ids:
+            self.visualizer.refresh_connections()
+
+    def _on_layer_feature_added(self, layer, fid):
+        """Put back the asset of a feature that reappeared (undo / roll-back of a delete)."""
+        detached = self._detached_assets.pop((layer.id(), fid), None)
+        if detached is None or self.visualizer is None:
+            return
+        esdl_model.restore_asset(detached)
+        self.visualizer.register_asset(detached.asset)
+        self.visualizer.refresh_connections()
+
+    def _log_committed_deletions(self, layer, fids):
+        """Log the asset deletions saved to *layer*; *fids* are the removed feature ids."""
+        removed = [
+            detached
+            for fid in fids
+            if (detached := self._detached_assets.pop((layer.id(), fid), None)) is not None
+        ]
+        self._log_deleted_assets([detached.asset for detached in removed])
+
+    def _log_deleted_assets(self, assets):
+        """Log deleted *assets* (all of one class), listing at most the first five names."""
+        if not assets:
+            return
+        class_name = type(assets[0]).__name__
+        names = [f"'{asset.name or asset.id}'" for asset in assets]
+        if len(names) == 1:
+            self._log_change(f"Deleted {class_name} {names[0]}")
+            return
+        more = f", \u2026 (+{len(names) - 5} more)" if len(names) > 5 else ""
+        self._log_change(f"Deleted {len(names)} {class_name} assets: {', '.join(names[:5])}{more}")
 
     # ------------------------------------------------------------------
     # Add-asset flow
@@ -320,14 +454,11 @@ class ESDLPlugin:
         layer = self.visualizer.add_assets_to_layer(assets, area.name or "")
         self._connect_layer_log_signals(layer)
 
-        msg = (
-            f"Converted {len(assets)} feature(s) from layer '{source_name}' "
-            f"into {plan.class_name} assets"
-        )
+        msg = f"Added {_count(len(assets), plan.class_name + ' asset')} from layer '{source_name}'"
         if plan.skipped:
-            msg += f" ({len(plan.skipped)} skipped)"
+            msg += f", {len(plan.skipped)} skipped"
         if plan.warning_count:
-            msg += f", {plan.warning_count} attribute value(s) left at ESDL default"
+            msg += f", {_count(plan.warning_count, 'warning')}"
         self._log_change(msg)
         self.iface.messageBar().pushMessage(
             "ESDL", msg, level=1 if plan.skipped or plan.warning_count else 0, duration=10
@@ -543,15 +674,9 @@ class ESDLPlugin:
         )
         if reply != QMessageBox.Yes:
             return
-        container = asset.eContainer()
-        feature = asset.eContainmentFeature()
-        if container is not None and feature is not None:
-            if feature.many:
-                container.eGet(feature).remove(asset)
-            else:
-                container.eSet(feature, None)
+        esdl_model.detach_asset(asset)
         self.visualizer.refresh_layers()
-        self._log_change(f"Deleted {type(asset).__name__} '{asset_name}'")
+        self._log_deleted_assets([asset])
 
     # ------------------------------------------------------------------
     # Add-connection flow
