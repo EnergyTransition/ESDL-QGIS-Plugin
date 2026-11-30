@@ -129,7 +129,7 @@ A [GitHub Actions workflow](.github/workflows/test.yml) runs the tests on every 
 
 ## Tutorials
 
-Coming soon
+Step-by-step tutorials for district heating design are in [docs/tutorials](docs/tutorials/README.md). They use the example ESDL file [Delft_TPSC.esdl](docs/tutorials/data/Delft_TPSC.esdl).
 
 ## Contributions
 
