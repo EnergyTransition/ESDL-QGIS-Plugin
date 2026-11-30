@@ -60,7 +60,7 @@ Restart QGIS afterwards and enable the plugin via **Plugins → Manage and Insta
 
 ```text
 src/
-├── __init__.py             # Plugin entry point — wires the dock, dialogs, importer, and visualizer together
+├── __init__.py             # Plugin entry point — wires the toolbar, dialogs, importer, and visualizer together
 ├── esdl_io.py              # Local .esdl file import/export dialogs and new empty energy system creation
 ├── esdl_model.py           # Pure ESDL domain logic: ports/connections, asset creation, class discovery
 ├── esdl_ecore.py           # Generic pyecore introspection helpers shared by the ESDL Browser and Table Editor
@@ -70,10 +70,11 @@ src/
 ├── metadata.txt            # QGIS plugin metadata (name, version, author, description, etc.)
 ├── requirements.txt        # Python dependencies (pyESDL) to install into QGIS's bundled interpreter
 ├── LICENSE                 # Apache 2.0 license, duplicated here so it ships inside the installable plugin ZIP
-├── icons/                  # Per-ESDL-class marker icons used on the map
+├── icons/                  # Per-ESDL-class marker icons used on the map; toolbar/ holds custom toolbar button icons
 └── ui/
     ├── intro_dialog.py         # Start screen for opening a local .esdl file or creating a new one
-    ├── dock.py                 # Main dock panel: asset/connection actions, ESDL Browser, Table Editor, export, action log
+    ├── toolbar.py              # ESDL toolbar: grouped icon buttons for asset/connection actions, ESDL Browser, Table Editor, export, log, close
+    ├── action_log_dialog.py    # Non-modal action log dialog opened from the toolbar
     ├── add_asset_dialog.py     # Add Asset flow dialogs
     ├── convert_layer_dialog.py # Convert from Layer dialog: bulk-create assets from another vector layer
     ├── connection_dialogs.py   # Add/Delete Connection flow dialogs
