@@ -65,6 +65,7 @@ src/
 ├── esdl_model.py           # Pure ESDL domain logic: ports/connections, asset creation, class discovery
 ├── esdl_ecore.py           # Generic pyecore introspection helpers shared by the ESDL Browser and Table Editor
 ├── esdl_visualize.py       # Renders the ESDL energy system as QGIS map layers and syncs edits back
+├── layer_import.py         # Convert from Layer: geometry preparation and attribute mapping of external vector layers
 ├── esdl.png                # Plugin toolbar/menu icon
 ├── metadata.txt            # QGIS plugin metadata (name, version, author, description, etc.)
 ├── requirements.txt        # Python dependencies (pyESDL) to install into QGIS's bundled interpreter
@@ -74,6 +75,7 @@ src/
     ├── intro_dialog.py         # Start screen for opening a local .esdl file or creating a new one
     ├── dock.py                 # Main dock panel: asset/connection actions, ESDL Browser, Table Editor, export, action log
     ├── add_asset_dialog.py     # Add Asset flow dialogs
+    ├── convert_layer_dialog.py # Convert from Layer dialog: bulk-create assets from another vector layer
     ├── connection_dialogs.py   # Add/Delete Connection flow dialogs
     ├── esdl_browser_dialog.py  # Generic ESDL object browser/editor
     ├── table_editor_dialog.py  # Bulk attribute/reference editor across all assets of one type
@@ -114,6 +116,16 @@ bandit -r src
 ```
 
 A [GitHub Actions workflow](.github/workflows/lint.yml) runs ruff and Bandit on every push.
+
+### Tests
+
+Unit tests use `unittest` and need QGIS's Python interpreter (with pyESDL installed). From the project root, e.g. with OSGeo4W:
+
+```bash
+C:\OSGeo4W\bin\python-qgis-ltr.bat -m unittest discover -s tests -t .
+```
+
+A [GitHub Actions workflow](.github/workflows/test.yml) runs the tests on every pull request in the official `qgis/qgis` Docker image.
 
 ## Tutorials
 

@@ -25,6 +25,7 @@ class ESDLDock(QDockWidget):
         self._edit_asset_callback = None
         self._move_asset_callback = None
         self._delete_asset_callback = None
+        self._convert_layer_callback = None
         self._connect_callback = None
         self._disconnect_callback = None
         self._browse_esdl_callback = None
@@ -73,6 +74,13 @@ class ESDLDock(QDockWidget):
         self._delete_asset_btn.clicked.connect(self._on_delete_asset)
         asset_row.addWidget(self._delete_asset_btn)
         layout.addLayout(asset_row)
+
+        self._convert_layer_btn = QPushButton("Convert from Layer (Beta)")
+        self._convert_layer_btn.setToolTip(
+            "Create ESDL assets in bulk from the features of another vector layer"
+        )
+        self._convert_layer_btn.clicked.connect(self._on_convert_layer)
+        layout.addWidget(self._convert_layer_btn)
 
         layout.addSpacing(8)
 
@@ -137,6 +145,10 @@ class ESDLDock(QDockWidget):
         """Register a callable invoked when the user clicks 'Delete Asset'."""
         self._delete_asset_callback = fn
 
+    def set_convert_layer_callback(self, fn):
+        """Register a callable invoked when the user clicks 'Convert from Layer'."""
+        self._convert_layer_callback = fn
+
     def set_connect_callback(self, fn):
         """Register a callable invoked when the user clicks 'Add Connection'."""
         self._connect_callback = fn
@@ -177,6 +189,10 @@ class ESDLDock(QDockWidget):
         if callable(self._delete_asset_callback):
             self._delete_asset_callback()
 
+    def _on_convert_layer(self):
+        if callable(self._convert_layer_callback):
+            self._convert_layer_callback()
+
     def _on_connect(self):
         if callable(self._connect_callback):
             self._connect_callback()
@@ -200,7 +216,7 @@ class ESDLDock(QDockWidget):
     def append_change(self, msg: str):
         """Append a timestamped entry to the action log."""
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self._log.append(f"[{ts}]  {msg}")
+        self._log.append(f"{ts}  {msg}")
 
     def closeEvent(self, event):
         """Closing this dock also closes the loaded ESDL — confirm first."""

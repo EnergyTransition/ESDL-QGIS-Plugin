@@ -1,0 +1,25 @@
+name: Tests
+
+on: [pull_request]
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    # Official QGIS image: provides the qgis Python bindings, which can't be pip-installed.
+    # Keep in line with qgisMinimumVersion in src/metadata.txt.
+    container:
+      image: qgis/qgis:3.44
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pyESDL
+        # venv with system site packages: sees the image's qgis bindings, while pip
+        # doesn't try to upgrade Debian-managed packages (e.g. certifi).
+        run: |
+          python3 -m venv --system-site-packages /tmp/venv
+          /tmp/venv/bin/pip install -r src/requirements.txt
+
+      - name: Run unit tests
+        run: /tmp/venv/bin/python -m unittest discover -s tests -t . -v
