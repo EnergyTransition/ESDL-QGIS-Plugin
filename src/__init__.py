@@ -169,8 +169,7 @@ class ESDLPlugin:
 
     def _export(self):
         self._finish_move_session()
-        if self.visualizer is not None:
-            self.visualizer.sync_from_layers()
+        self._sync_layers_to_model()
         result = export_esdl_file(self.iface.mainWindow(), self.esh, self.energy_system)
         if result is False:
             self._log_change("Export failed.")
@@ -201,7 +200,7 @@ class ESDLPlugin:
             return
         self._logged_layer_ids.add(layer.id())
         layer.committedAttributeValuesChanges.connect(
-            lambda _layer_id, changes, lyr=layer: self._log_committed_attributes(lyr, changes)
+            lambda _layer_id, changes, lyr=layer: self._on_committed_attributes(lyr, changes)
         )
         layer.committedGeometriesChanges.connect(
             lambda _layer_id, changes, lyr=layer: self._log_committed_geometries(lyr, changes)
@@ -241,8 +240,69 @@ class ESDLPlugin:
                 name = feat["name"]
         return f"{kind} '{name}'" if name else f"{kind} feature {fid}"
 
-    def _log_committed_attributes(self, layer, changes):
-        """Log attribute edits saved to *layer*; *changes* maps fid -> {field_idx: value}."""
+    def _on_committed_attributes(self, layer, changes):
+        """
+        Apply attribute edits saved to *layer* to the model and log them.
+        *changes* maps fid -> {field_idx: value}. On layers that are not asset
+        layers (Areas, Connections) there is no model to update; edits are only logged.
+        """
+        if self.visualizer is None or not self.visualizer.is_asset_layer(layer):
+            self._log_layer_attribute_changes(layer, changes)
+            return
+        edits = self.visualizer.apply_attribute_edits(layer, changes)
+        rejected_count = self._log_attribute_edits(edits)
+        if rejected_count:
+            self.iface.messageBar().pushMessage(
+                "ESDL",
+                f"{_count(rejected_count, 'attribute value')} rejected and reset to the ESDL "
+                "model's value \u2014 see the action log.",
+                level=1,
+                duration=10,
+            )
+
+    def _log_attribute_edits(self, edits) -> int:
+        """
+        Log *edits* (AttributeEdit list) per asset: the accepted ones as 'Changed ...',
+        the rejected ones as 'Rejected ...'. Returns the number of rejected edits.
+        """
+        rejected_count = 0
+        groups = {}
+        for edit in edits:
+            groups.setdefault(id(edit.asset), []).append(edit)
+        for assets_edits in groups.values():
+            asset = assets_edits[0].asset
+            label = f"{type(asset).__name__} '{asset.name or asset.id}'"
+            accepted = [e for e in assets_edits if e.error is None]
+            rejected = [e for e in assets_edits if e.error is not None]
+            if accepted:
+                parts = ", ".join(f"{e.field} \u2192 {e.value!r}" for e in accepted)
+                self._log_change(f"Changed {label}: {parts}")
+            if rejected:
+                rejected_count += len(rejected)
+                parts = ", ".join(f"{e.field} {e.raw!r} ({e.error})" for e in rejected)
+                self._log_change(f"Rejected {_count(len(rejected), 'value')} for {label}: {parts}")
+        return rejected_count
+
+    def _sync_layers_to_model(self):
+        """
+        Before export, apply what the asset layers show to the model (see
+        ESDLVisualizer.sync_from_layers) and report any invalid unsaved cell
+        values, which are not exported.
+        """
+        if self.visualizer is None:
+            return
+        rejected = [edit for edit in self.visualizer.sync_from_layers() if edit.error]
+        if self._log_attribute_edits(rejected):
+            self.iface.messageBar().pushMessage(
+                "ESDL",
+                f"{_count(len(rejected), 'invalid attribute value')} in unsaved edits not "
+                "exported; the ESDL model's value was used \u2014 see the action log.",
+                level=1,
+                duration=10,
+            )
+
+    def _log_layer_attribute_changes(self, layer, changes):
+        """Log attribute edits saved to a layer that has no counterpart in the model."""
         fields = layer.fields()
         for fid, values in changes.items():
             parts = ", ".join(f"{fields[idx].name()} \u2192 {val!r}" for idx, val in values.items())

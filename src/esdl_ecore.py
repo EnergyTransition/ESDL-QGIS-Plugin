@@ -66,31 +66,6 @@ def coerce_attr_value(value, is_enum: bool = False):
     return str(value) if value is not None else ""
 
 
-def set_esdl_attr(asset, name: str, raw_value) -> None:
-    """
-    Write a value back to a pyESDL asset attribute, coercing *raw_value*
-    (typically a string from an edited attribute table cell) to the attribute's current
-    Python type. Silently skips on error.
-    """
-    current = getattr(asset, name, None)
-    try:
-        if isinstance(current, bool):
-            setattr(asset, name, str(raw_value).lower() == "true")
-        elif isinstance(current, int):
-            setattr(asset, name, int(raw_value))
-        elif isinstance(current, float):
-            setattr(asset, name, float(raw_value))
-        elif current is not None and not isinstance(current, str):
-            # Likely an Enum — look up by name string
-            enum_cls = type(current)
-            setattr(asset, name, enum_cls.from_string(str(raw_value)))
-        else:
-            setattr(asset, name, str(raw_value) if raw_value is not None else None)
-    except Exception as exc:
-        # non-critical; leave the original value unchanged
-        logger.debug("Could not set attribute %r on %r: %s", name, asset, exc)
-
-
 # ---------------------------------------------------------------------------
 # Typed value conversion (Convert from Layer flow, Attribute Table sync)
 #
