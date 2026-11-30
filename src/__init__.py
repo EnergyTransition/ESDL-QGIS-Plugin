@@ -2,7 +2,6 @@ import os
 from pathlib import Path
 
 from qgis.PyQt.QtWidgets import QAction, QDialog, QMessageBox, QPushButton
-from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt import sip
 from qgis.core import Qgis
@@ -10,13 +9,14 @@ from qgis.core import Qgis
 from . import esdl_model
 from .esdl_io import export_esdl_file
 from .esdl_visualize import ESDLVisualizer, qgs_geom_to_esdl
+from .ui.action_log_dialog import ActionLogDialog
 from .ui.add_asset_dialog import AddAttributesDialog, PickAssetDialog
 from .ui.connection_dialogs import ConnectPortsDialog, DisconnectDialog
 from .ui.convert_layer_dialog import ConvertLayerDialog
-from .ui.dock import ESDLDock
 from .ui.esdl_browser_dialog import EsdlBrowserDialog
 from .ui.intro_dialog import ESDLIntroDialog
 from .ui.table_editor_dialog import TableEditorDialog
+from .ui.toolbar import ESDLToolbar
 from .ui.map_tools import (
     AssetPickerMapTool,
     CanvasCancelFilter,
@@ -43,7 +43,8 @@ class ESDLPlugin:
         self.esh = None
         self.energy_system = None
         self.visualizer = None
-        self._dock = None
+        self._toolbar = None
+        self._log_dialog = None
         self._active_map_tool = None
         self._logged_layer_ids = set()
         # (layer id, feature id) -> DetachedAsset, for features deleted in QGIS
@@ -67,9 +68,7 @@ class ESDLPlugin:
     def unload(self):
         self._finish_move_session()
         self.iface.removeToolBarIcon(self.action)
-        if self._dock is not None:
-            self.iface.removeDockWidget(self._dock)
-            self._dock = None
+        self._remove_session_ui()
         if self.visualizer is not None:
             self.visualizer.remove_layers()
             self.visualizer = None
@@ -101,11 +100,36 @@ class ESDLPlugin:
             self._export()
         self._close_current()
 
+    def _request_close(self):
+        """Toolbar 'Close ESDL': offer to export first, then close the session."""
+        reply = QMessageBox.question(
+            self.iface.mainWindow(),
+            "Close ESDL",
+            "This will close the currently loaded ESDL.\nExport as .esdl file before closing?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        if reply == QMessageBox.Cancel:
+            return
+        # Keep the session open if the export was cancelled or failed.
+        if reply == QMessageBox.Save and not self._export():
+            return
+        self._close_current()
+
+    def _remove_session_ui(self):
+        """Remove the ESDL toolbar and action log dialog, if present."""
+        if self._toolbar is not None:
+            self.iface.mainWindow().removeToolBar(self._toolbar)
+            self._toolbar.deleteLater()
+            self._toolbar = None
+        if self._log_dialog is not None:
+            self._log_dialog.close()
+            self._log_dialog.deleteLater()
+            self._log_dialog = None
+
     def _close_current(self):
         self._finish_move_session()
-        if self._dock is not None:
-            self.iface.removeDockWidget(self._dock)
-            self._dock = None
+        self._remove_session_ui()
         if self.visualizer is not None:
             self.visualizer.remove_layers()
             self.visualizer = None
@@ -127,23 +151,8 @@ class ESDLPlugin:
         self.visualizer = ESDLVisualizer(esh, energy_system)
         layers = self.visualizer.create_and_add_layers()
 
-        self._dock = ESDLDock(
-            energy_system,
-            source_label=source_label,
-            parent=self.iface.mainWindow(),
-        )
-        self._dock.set_export_callback(self._export)
-        self._dock.set_add_asset_callback(self._start_add_asset)
-        self._dock.set_edit_asset_callback(self._start_edit_asset)
-        self._dock.set_move_asset_callback(self._start_move_asset)
-        self._dock.set_delete_asset_callback(self._start_delete_asset)
-        self._dock.set_convert_layer_callback(self._start_convert_layer)
-        self._dock.set_connect_callback(self._start_connect)
-        self._dock.set_disconnect_callback(self._start_disconnect)
-        self._dock.set_browse_esdl_callback(self._start_browse_esdl)
-        self._dock.set_table_editor_callback(self._start_table_editor)
-        self._dock.set_close_callback(self._on_dock_closed)
-        self.iface.addDockWidget(Qt.RightDockWidgetArea, self._dock)
+        self._log_dialog = ActionLogDialog(energy_system.name or "", parent=self.iface.mainWindow())
+        self._build_toolbar(energy_system, source_label)
 
         for layer in layers:
             self._connect_layer_log_signals(layer)
@@ -154,18 +163,55 @@ class ESDLPlugin:
             level=0,
         )
 
-    def _on_dock_closed(self):
-        """Called after the user confirms closing the ESDL dock (closeEvent already accepted)."""
-        self._finish_move_session()
-        if self.visualizer is not None:
-            self.visualizer.remove_layers()
-            self.visualizer = None
-        self._dock = None
-        self.esh = None
-        self.energy_system = None
-        self._active_map_tool = None
-        self._logged_layer_ids.clear()
-        self._detached_assets.clear()
+    def _build_toolbar(self, energy_system, source_label: str):
+        """Create the ESDL toolbar and wire each button to its flow."""
+        toolbar = ESDLToolbar(energy_system.name or "", parent=self.iface.mainWindow())
+        toolbar.setIconSize(self.iface.iconSize(False))
+        if source_label:
+            toolbar.setToolTip(f"{toolbar.windowTitle()} ({source_label})")
+
+        map_tools = {
+            "add_asset": self._start_add_asset,
+            "edit_asset": self._start_edit_asset,
+            "move_asset": self._start_move_asset,
+            "delete_asset": self._start_delete_asset,
+            "add_connection": self._start_connect,
+            "delete_connection": self._start_disconnect,
+        }
+        for key, start in map_tools.items():
+            toolbar.action(key).triggered.connect(
+                lambda _checked=False, k=key, fn=start: self._run_tool_action(k, fn)
+            )
+        plain_actions = {
+            "convert_layer": self._start_convert_layer,
+            "browse_esdl": self._start_browse_esdl,
+            "table_editor": self._start_table_editor,
+            "export": self._export,
+            "action_log": self._log_dialog.show_log,
+            "close": self._request_close,
+        }
+        for key, fn in plain_actions.items():
+            toolbar.action(key).triggered.connect(lambda _checked=False, fn=fn: fn())
+
+        self._toolbar = toolbar
+        self.iface.addToolBar(toolbar)
+
+    def _run_tool_action(self, key: str, start):
+        """
+        Run a map-tool flow; if it did not end up activating a tool for this
+        button (e.g. the picker dialog was cancelled), un-highlight the button.
+        """
+        action = self._toolbar.action(key)
+        start()
+        tool = self.iface.mapCanvas().mapTool()
+        if tool is None or tool.action() is not action:
+            action.setChecked(False)
+
+    def _set_map_tool(self, tool, key: str):
+        """Activate *tool* on the canvas, tied to toolbar button *key* for highlighting."""
+        if self._toolbar is not None:
+            tool.setAction(self._toolbar.action(key))
+        self.iface.mapCanvas().setMapTool(tool)
 
     def _export(self):
         self._finish_move_session()
@@ -182,15 +228,15 @@ class ESDLPlugin:
     # ------------------------------------------------------------------
 
     def _log_change(self, msg: str):
-        """Append *msg* to the dock's action log, if the dock is open."""
-        if self._dock is not None:
-            self._dock.append_change(msg)
+        """Append *msg* to the action log, if an ESDL is loaded."""
+        if self._log_dialog is not None:
+            self._log_dialog.append_change(msg)
 
     def _connect_layer_log_signals(self, layer):
         """
         Hook a layer's edit signals so QGIS feature edits (Move Asset, the
         attribute table, deleting features) are synced to the model and
-        recorded in the dock's action log. Only committed edits are logged,
+        recorded in the action log. Only committed edits are logged,
         so dragging, undo and cancelled sessions don't flood the log.
         Idempotent: a layer that is already connected is skipped, so this
         is safe to call again for layers created after the initial load
@@ -389,7 +435,7 @@ class ESDLPlugin:
 
         tool.geometry_captured.connect(lambda geom: self._on_geometry_captured(geom, pick))
         self._active_map_tool = tool  # keep reference to prevent GC
-        canvas.setMapTool(tool)
+        self._set_map_tool(tool, "add_asset")
         self.iface.messageBar().pushMessage(
             "ESDL",
             f"Adding {pick['class_name']} \u2014 {hint_msg}",
@@ -473,7 +519,7 @@ class ESDLPlugin:
         tool = AssetPickerMapTool(self.iface.mapCanvas(), self.visualizer)
         tool.asset_selected.connect(self._on_asset_selected_for_edit)
         self._active_map_tool = tool
-        self.iface.mapCanvas().setMapTool(tool)
+        self._set_map_tool(tool, "edit_asset")
         self.iface.messageBar().pushMessage(
             "ESDL",
             "Click an asset on the map to open it in the ESDL Browser. Right-click cancels.",
@@ -505,7 +551,7 @@ class ESDLPlugin:
         tool = AssetPickerMapTool(self.iface.mapCanvas(), self.visualizer)
         tool.asset_selected.connect(self._on_asset_selected_for_move)
         self._active_map_tool = tool
-        self.iface.mapCanvas().setMapTool(tool)
+        self._set_map_tool(tool, "move_asset")
         self.iface.messageBar().pushMessage(
             "ESDL",
             "Hover to highlight an asset, click it to move it. Esc or right-click cancels.",
@@ -542,6 +588,10 @@ class ESDLPlugin:
             "cancel_filter": None,
         }
         self._activate_move_tool(whole_asset=False)
+        if self._toolbar is not None:
+            # The picker tool just handed over to QGIS's editing tool; keep
+            # Move Asset highlighted for the whole move session.
+            self._toolbar.action("move_asset").setChecked(True)
         canvas = self.iface.mapCanvas()
         canvas.mapToolSet.connect(self._on_map_tool_set_during_move)
         # Esc / right-click are intercepted before QGIS's tools see them.
@@ -625,6 +675,12 @@ class ESDLPlugin:
         # before the edit buffer is committed or rolled back.
         if canvas.mapTool() in session["tools"]:
             self.iface.actionPan().trigger()
+        if self._toolbar is not None:
+            # Unless the user re-clicked Move Asset, which just started a new picker.
+            current = canvas.mapTool()
+            move_action = self._toolbar.action("move_asset")
+            if current is None or current.action() is not move_action:
+                move_action.setChecked(False)
 
         layer = session["layer"]
         if not sip.isdeleted(layer):
@@ -652,7 +708,7 @@ class ESDLPlugin:
         tool = AssetPickerMapTool(self.iface.mapCanvas(), self.visualizer)
         tool.asset_selected.connect(self._on_asset_selected_for_delete)
         self._active_map_tool = tool
-        self.iface.mapCanvas().setMapTool(tool)
+        self._set_map_tool(tool, "delete_asset")
         self.iface.messageBar().pushMessage(
             "ESDL",
             "Click an asset on the map to delete it. Right-click cancels.",
@@ -687,7 +743,7 @@ class ESDLPlugin:
         tool = ConnectAssetsMapTool(self.iface.mapCanvas(), self.visualizer)
         tool.assets_selected.connect(self._on_assets_selected)
         self._active_map_tool = tool
-        self.iface.mapCanvas().setMapTool(tool)
+        self._set_map_tool(tool, "add_connection")
         self.iface.messageBar().pushMessage(
             "ESDL",
             "Click the source asset, then the target asset. Right-click undoes the "
@@ -730,7 +786,7 @@ class ESDLPlugin:
         tool = AssetPickerMapTool(self.iface.mapCanvas(), self.visualizer)
         tool.asset_selected.connect(self._on_asset_selected_for_disconnect)
         self._active_map_tool = tool
-        self.iface.mapCanvas().setMapTool(tool)
+        self._set_map_tool(tool, "delete_connection")
         self.iface.messageBar().pushMessage(
             "ESDL",
             "Click an asset on the map to remove one of its connections. Right-click cancels.",
