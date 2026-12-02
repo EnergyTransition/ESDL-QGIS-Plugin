@@ -112,9 +112,11 @@ Choose **Export as .esdl file** and save a new file, for example `Delft_extended
 
 Inspect the exported file in the ESDL MapEditor, or close the current ESDL session before reopening the file in the plugin. Check that the new demand, both pipes, their port connections and carrier assignments are present. This checks the saved edits, not simulation or optimisation readiness: profiles, pipe properties such as cost reference, and other tool-specific inputs still need to be completed.
 
+![Inspect edited ESDL on MapEditor](img/t1_8_1_inspect_edited_esdl_on_MapEditor.png)
+
 When finished, choose **Close ESDL**. The confirmation offers **Save**, **Discard** and **Cancel**. Closing the ESDL session removes its generated layer group.
 
-![Close ESDL confirmation offering to export before closing the session](img/t1_8_export_esdl_and_close_plugin.png)
+![Close ESDL confirmation offering to export before closing the session](img/t1_8_2_export_esdl_and_close_plugin.png)
 
 ## Known limitations
 

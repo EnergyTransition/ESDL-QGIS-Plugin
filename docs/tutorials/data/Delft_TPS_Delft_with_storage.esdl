@@ -2,7 +2,7 @@
 <esdl:EnergySystem xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:esdl="http://www.tno.nl/esdl" version="30" id="da06f748-38f6-41b3-998c-c9858ddbe3f0" description="" esdlVersion="v2401" name="Delft_TPS_Delft_with_storage">
   <instance xsi:type="esdl:Instance" id="b5d2f9ba-899f-4ed3-a1a6-468083080c29" name="Untitled Instance">
     <area xsi:type="esdl:Area" id="ab5cb07c-1842-4bb1-872f-480a19feabb5" name="Untitled Area">
-      <KPIs xsi:type="esdl:KPIs" id="7d95fac5-7cba-4594-966f-ebec51b3e1c6">
+      <KPIs xsi:type="esdl:KPIs" id="7d95fac5-7cba-4594-966f-ebec51b3e1c5">
         <kpi xsi:type="esdl:DistributionKPI" name="High level cost breakdown [EUR] (yearly averaged)">
           <quantityAndUnit xsi:type="esdl:QuantityAndUnitType" physicalQuantity="COST" unit="EURO"/>
           <distribution xsi:type="esdl:StringLabelDistribution">
