@@ -6,26 +6,24 @@ Load or create, visualize, edit, and export [ESDL](https://energytransition.gith
 
 - QGIS **3.44** — the plugin is developed and tested against this version only.
   It has **not** been tested on other QGIS 3.x releases or on QGIS 4.x, and may not work there.
-- The [`pyESDL`](https://pypi.org/project/pyESDL/) package (and its dependencies), see [Dependencies](#dependencies) below.
+- The [`pyESDL`](https://pypi.org/project/pyESDL/) package (and its dependencies). See [Dependencies](#dependencies) below.
 
 ## Installation
 
 Pick one of the following, depending on your situation.
+Make sure pyESDL is installed before using the plugin. See [Dependencies](#dependencies) below.
 
-### Option 1: Install from a ZIP file
+### Option 1: Install from the official QGIS Plugin Repository
+
+The plugin is currently published on [plugins.qgis.org](https://plugins.qgis.org/).
+
+1. In QGIS, go to **Plugins → Manage and Install Plugins**.
+2. Switch to the **All** tab, search for **ESDL QGIS Plugin**, and install it. (Your QGIS version should be >= 3.44 to be able to find it)
+
+### Option 2: Install from a ZIP file
 
 1. Download or clone this repository and compress the [`src/`](src) folder into a `.zip` file.
 2. In QGIS, go to **Plugins → Manage and Install Plugins → Install from ZIP**, then select the file.
-3. Install the Python dependencies (see [Dependencies](#dependencies)) before using the plugin.
-
-### Option 2: Install from the official QGIS Plugin Repository
-
-The plugin is currently published on [plugins.qgis.org](https://plugins.qgis.org/) as an experimental plugin. Experimental plugins are hidden by default, so you'll need to enable them first:
-
-1. In QGIS, go to **Plugins → Manage and Install Plugins**.
-2. Open the **Settings** tab.
-3. Check **Show also Experimental Plugins**.
-4. Switch to the **All** tab, search for **ESDL QGIS Plugin**, and install it.
 
 ### Option 3: Development setup (local development only)
 
@@ -36,7 +34,7 @@ $qgisPlugins = "C:\Users\<you>\AppData\Roaming\QGIS\QGIS3\profiles\default\pytho
 New-Item -ItemType SymbolicLink -Path "$qgisPlugins\ESDL-QGIS-Plugin" -Target "C:\path\to\ESDL-QGIS-Plugin\src"
 ```
 
-Then install the dependencies (see below) and restart QGIS.
+Restart QGIS to use the plugin.
 
 ## Dependencies
 
@@ -130,7 +128,7 @@ A [GitHub Actions workflow](.github/workflows/test.yml) runs the tests on every 
 
 ## Tutorials
 
-Coming soon
+See example tutorials for district heating design use cases in [docs/tutorials](docs/tutorials/README.md).
 
 ## Contributions
 
