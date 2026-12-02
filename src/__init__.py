@@ -58,7 +58,7 @@ class ESDLPlugin:
     def initGui(self):
         # Create an action (i.e. a button) with Logo
         icon = QIcon(os.path.join(self.wd, "esdl.png"))
-        self.action = QAction(icon, "ESDL QGIS Plugin dev", self.iface.mainWindow())
+        self.action = QAction(icon, "ESDL QGIS Plugin", self.iface.mainWindow())
 
         self.action.triggered.connect(self.run)
 
